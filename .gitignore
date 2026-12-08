@@ -1,0 +1,17 @@
+# Build artifacts
+/cc-orch
+/cc-orch-debug
+/cc-orch-san
+*.tmp
+*.o
+*.dSYM/
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS
+.DS_Store
+*.swp
+.vscode/
+.idea/

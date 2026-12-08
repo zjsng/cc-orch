@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.cc }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            cc: clang
+          - os: ubuntu-latest
+            cc: gcc
+          - os: ubuntu-latest
+            cc: clang
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Linux sanitizers
+        if: runner.os == 'Linux'
+        run: |
+          # High-entropy ASLR on recent Ubuntu kernels breaks ASan's shadow memory mapping.
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          if [ "$CC" = clang ]; then
+            v=$(clang -dumpversion | cut -d. -f1)
+            dpkg -s "libclang-rt-$v-dev" >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y "libclang-rt-$v-dev"; }
+          fi
+
+      - name: Build (-Wall -Wextra -Werror)
+        run: |
+          make
+          ./cc-orch --version
+          ls -l cc-orch
+
+      - name: Test
+        run: make test
+
+      - name: Test under ASan + UBSan
+        run: make test-san
+
+      - name: Lint install.sh
+        run: |
+          bash -n install.sh
+          if command -v shellcheck >/dev/null; then shellcheck install.sh; fi
+
+      - name: Install into a scratch HOME
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          PATH="$HOME/.local/bin:$PATH" ./install.sh --antigravity
+          test -x "$HOME/.local/bin/cc-orch"
+          test -f "$HOME/.agents/skills/claude-orchestrator/SKILL.md"
+          test -L "$HOME/.gemini/config/skills/claude-orchestrator"
