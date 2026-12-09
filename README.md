@@ -1,5 +1,8 @@
 # cc-orch
 
+[![CI](https://github.com/zjsng/cc-orch/actions/workflows/ci.yml/badge.svg)](https://github.com/zjsng/cc-orch/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/zjsng/cc-orch)](https://github.com/zjsng/cc-orch/releases/latest)
+
 **A lightweight talker + headless Claude Code subagents.**
 
 `cc-orch` lets a host agent (Antigravity, Codex, Claude Code itself, or you at a shell) act as a lean *talker* that
@@ -71,6 +74,22 @@ cd cc-orch
 (Antigravity). It checks that `claude` and `~/.local/bin` are on `PATH`, and prints the optional talker rule without
 editing any of your files. An existing skill directory it didn't install is backed up to
 `~/.local/state/cc-orch/backups/`.
+
+### Prebuilt binaries
+
+[GitHub Releases](https://github.com/zjsng/cc-orch/releases) has tarballs for macOS arm64 and Linux x86_64 and aarch64
+(statically linked, so about 700 KB), so no compiler or `make` is needed. Download one and `SHA256SUMS.txt` into an empty directory, then:
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt   # Linux: sha256sum
+tar -xzf cc-orch-v*.tar.gz
+./cc-orch-v*/install.sh
+```
+
+The macOS binary is not notarized. If a browser download is blocked by Gatekeeper, run
+`xattr -d com.apple.quarantine` on the tarball before extracting.
+
+### Installer options
 
 | Option | Effect |
 |---|---|

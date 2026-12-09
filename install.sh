@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build cc-orch, install it, and install the claude-orchestrator Agent Skill. Never edits your rules files.
+# Install cc-orch (built from source, or the prebuilt binary in a release tarball) and the claude-orchestrator Agent Skill. Never edits your rules files.
 set -euo pipefail
 
 usage() {
@@ -69,10 +69,14 @@ place() {
   fi
 }
 
-command -v make >/dev/null || { echo "install.sh: needs make and a C compiler (macOS: xcode-select --install)" >&2; exit 1; }
-
-say "building cc-orch"
-make -C "$repo" >/dev/null
+# A release tarball has no Makefile, only the binary.
+if [ -f "$repo/Makefile" ]; then
+  command -v make >/dev/null || { echo "install.sh: needs make and a C compiler (macOS: xcode-select --install)" >&2; exit 1; }
+  say "building cc-orch"
+  make -C "$repo" >/dev/null
+else
+  "$repo/cc-orch" --version >/dev/null || { echo "install.sh: $repo/cc-orch does not run here; download the release for this OS and CPU, or build from source" >&2; exit 1; }
+fi
 
 bindir="$prefix/bin"
 mkdir -p "$bindir"
@@ -80,7 +84,13 @@ if [ "$symlink" = 1 ]; then
   ln -sfn "$repo/cc-orch" "$bindir/cc-orch"
   say "linked $bindir/cc-orch -> $repo/cc-orch"
 else
-  make -C "$repo" install PREFIX="$prefix" >/dev/null
+  if [ -f "$repo/Makefile" ]; then
+    make -C "$repo" install PREFIX="$prefix" >/dev/null
+  else  # copy, then rename, as `make install` does: running hosts keep the old binary
+    cp "$repo/cc-orch" "$bindir/.cc-orch.tmp"
+    chmod 755 "$bindir/.cc-orch.tmp"
+    mv -f "$bindir/.cc-orch.tmp" "$bindir/cc-orch"
+  fi
   say "installed $bindir/cc-orch"
 fi
 

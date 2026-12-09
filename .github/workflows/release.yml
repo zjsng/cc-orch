@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: darwin-arm64
+            ldflags: ''
+          # Static, so the binary doesn't depend on the runner's glibc.
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ldflags: -static
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+            ldflags: -static
+    env:
+      TARGET: ${{ matrix.target }}
+      LDFLAGS: ${{ matrix.ldflags }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test
+        run: |
+          make VERSION="${TAG#v}"
+          make test
+
+      - name: Package
+        run: |
+          name="cc-orch-$TAG-$TARGET"
+          mkdir -p "dist/$name/docs" "dist/$name/skills"
+          cp cc-orch LICENSE README.md install.sh "dist/$name/"
+          cp docs/talker-rule.md "dist/$name/docs/"
+          cp -R skills/claude-orchestrator "dist/$name/skills/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+
+      - name: Verify the tarball installs on its own
+        run: |
+          name="cc-orch-$TAG-$TARGET"
+          scratch="$RUNNER_TEMP/verify"
+          mkdir -p "$scratch/home"
+          tar -xzf "dist/$name.tar.gz" -C "$scratch"
+          export HOME="$scratch/home"
+          cd "$scratch"
+          "./$name/install.sh"
+          test "$("$HOME/.local/bin/cc-orch" --version)" = "cc-orch ${TAG#v}"
+          test -f "$HOME/.agents/skills/claude-orchestrator/SKILL.md"
+          if [ "$RUNNER_OS" = Linux ]; then
+            file "$HOME/.local/bin/cc-orch" | grep 'statically linked'
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksum
+        run: |
+          cd dist
+          sha256sum "cc-orch-$TAG-darwin-arm64.tar.gz" "cc-orch-$TAG-linux-x86_64.tar.gz" \
+            "cc-orch-$TAG-linux-aarch64.tar.gz" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # This version's CHANGELOG.md section; GitHub's generated notes follow it.
+          touch notes.md
+          if [ -f CHANGELOG.md ]; then
+            awk -v head="## [${TAG#v}]" '/^## |^\[[^]]*\]: / { on = index($0, head) == 1; next } on' CHANGELOG.md > notes.md
+          fi
+          pre=false
+          case "$TAG" in *-*) pre=true ;; esac
+          gh release create "$TAG" --verify-tag --title "cc-orch $TAG" --notes-file notes.md --generate-notes \
+            --prerelease="$pre" dist/*.tar.gz dist/SHA256SUMS.txt
