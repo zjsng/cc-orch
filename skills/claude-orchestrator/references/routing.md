@@ -1,6 +1,6 @@
 # Routing by task shape
 
-Pick the shape before the first spawn and put it in the brief. The default model is `opus` at `high`. Explicit user, project, and approval rules on model, effort, tools, and review always win over this table.
+Pick the shape before the first spawn and put it in the brief. `cc-task.py route SHAPE` prints this table's pick, and `cc-task.py run` applies it ([`task-companion.md`](task-companion.md)); change both together. The default model is `opus` at `high`. Explicit user, project, and approval rules on model, effort, tools, and review always win over this table.
 
 | Shape | Who | Model | Review | Stop when |
 | --- | --- | --- | --- | --- |

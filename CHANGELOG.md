@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Skill companion `cc-task.py route|run|fix` (opt-in): `run TASK --shape SHAPE --repo DIR <brief` routes by task
+  shape (opus/high default, sonnet/medium or the task's own script for mechanical work, explicit options win), spawns
+  `TASK.<r|w|v><n>` through `cc-orch` with `--ctx-guard`, and hands off to a bounded number of fresh successors only
+  after a clean exit, a worker-written handoff file and continuation line, no live writer or job, and an unchanged
+  checkout and note inputs; otherwise it saves a ready brief and prints `run TASK --resume`. It never stops a worker.
+  Every end saves per-role usage from `cc-orch usage --task --json`; `fix record` and `fix report` compare baseline and
+  pilot fixes per repo.
 - `--ctx-guard on|off|ADVICE[,CHECKPOINT]` and `$CLAUDE_ORCHESTRATOR_CTX_GUARD`: opt-in, saved with the worker. Steers
   once at 120k context tokens to keep context lean and once at 150k to write a handoff file, only mid-turn after a
   tool call. Never interrupts, stops work, or starts a turn; each level is sent once per session, across resumes.

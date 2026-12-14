@@ -50,7 +50,7 @@ jobs:
         run: make test-san
 
       - name: Test the optional skill companion
-        run: python3 tests/test_task_companion.py
+        run: python3 -B -m unittest discover -s tests -p 'test_task_*.py'
 
       - name: Lint install.sh
         run: |

@@ -2,7 +2,7 @@
 
 Finish or unblock the user's task first. Then fix the **root cause** at its source, so the next session never hits it.
 
-The source of truth is the `cc-orch` repo (`github.com/zjsng/cc-orch`): `src/cc-orch.c`, `tests/`, and this skill in `skills/claude-orchestrator/`, whose optional `scripts/cc-task.py` is covered by `tests/test_task_companion.py`. After `install.sh --symlink`, `readlink "$(command -v cc-orch)"` points into the local clone, and the installed skill is that same directory. After a copy install, make every change in the clone and rerun `./install.sh`.
+The source of truth is the `cc-orch` repo (`github.com/zjsng/cc-orch`): `src/cc-orch.c`, `tests/`, and this skill in `skills/claude-orchestrator/`, whose optional `scripts/cc-task.py` is covered by `tests/test_task_*.py` (`python3 -B -m unittest discover -s tests -p 'test_task_*.py'`), with `tests/fake_cc_orch.py` standing in for `cc-orch`. After `install.sh --symlink`, `readlink "$(command -v cc-orch)"` points into the local clone, and the installed skill is that same directory. After a copy install, make every change in the clone and rerun `./install.sh`.
 
 1. **Diagnose.** Use the failing command and its error, the trace, and `cc-orch log NAME`. *Done when* you can reproduce one root cause, or point to it happening twice. Otherwise, change nothing.
 2. **Fix** it in the first place below that can hold the fix:

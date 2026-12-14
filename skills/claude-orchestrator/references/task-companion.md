@@ -34,3 +34,25 @@ A note is navigation: it tells a worker where to look. It is never a gate receip
 - `interrupted` means no exit status was recorded: the supervisor never started or vanished. Read the log, then start a new ID.
 
 The job result is the runner's report, independent of the gate verdict. The verdict stays pending until you have read the gate's own output and checked it against the brief's done criterion and any review the repo requires.
+
+### Runner
+
+`run` is optional. It turns one fix into one command: route, spawn, verify handoffs, save usage.
+
+```bash
+T=<skill>/scripts/cc-task.py   # runs: keep one private CC_TASK_DIR per repo, so fix report sees every fix
+python3 -B "$T" run fix-auth --shape small-repro --repo /abs/repo --note fix-auth <<'EOF2'
+<brief>
+EOF2
+python3 -B "$T" run fix-auth --shape small-repro --repo /abs/repo --role reviewer --diff main...HEAD <<'EOF2'
+<review brief from the issue record>
+EOF2
+python3 -B "$T" run bump-v2 --shape mechanical --repo /abs/repo -- make bump VERSION=2   # a script, no worker
+```
+
+- **Route.** `--shape` picks the role, model and effort through the one routing table (`route SHAPE` prints it). `--role`, `--model` and `--effort` win. The runner never lifts `--ro`, adds subagents, or skips the review the shape names; a high-impact or uncertain result still needs `--role reviewer` and the user's call.
+- **Names.** Workers are `TASK.r1`, `TASK.w2`, `TASK.v3`: unique, task-prefixed, so `cc-orch usage --task TASK.` finds them. Writers hold a per-checkout lock and are refused while another live, non-read-only worker or a cc-task job runs there.
+- **Handoff.** Writers get `--ctx-guard` (default `on`) and a protocol: at the checkpoint, write the handoff file named in the brief (8 KB at most) and end the reply with the line `cc-task: continue`. A fresh successor starts only when the worker exited ok with no `bg=` or `denied=`, the handoff is fresh, bounded and credential-free, no other writer, warm worker or job is live in the checkout, the branch is unchanged and HEAD descends from the start, and `--base` and the `--note` inputs are unchanged. At most `--max-successors` (default 2) start on their own.
+- **Stop.** Otherwise it prints the reasons, saves `next-brief.md` (when the handoff is usable), prints `run TASK --resume`, and exits 6. Resume is your deliberate call: it re-checks live writers, jobs, checkout and branch, then accepts the files as they are.
+- **Exits.** 0 completed, 1 failed (`cc-orch`'s own nonzero exit, such as 124, is passed on), 2 refused, 6 stopped at a handoff, 128+N interrupted. An interrupted runner leaves its worker running; check `cc-orch status NAME`.
+- **Usage.** Every end writes `fixes/TASK.json`: route, revision, outcome, elapsed, and per-role tokens from `cc-orch usage --json`, with what is incomplete (partial turns, missing logs, an interruption). No prompts or logs. Briefs, reports and handoffs stay in `runs/TASK/` in the private state dir. See [`pilot.md`](pilot.md) for `fix record` and `fix report`.

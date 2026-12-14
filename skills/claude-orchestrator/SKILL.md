@@ -50,7 +50,7 @@ cc-orch list --cwd /abs/repo       # every chat shares one worker list, so scope
 5. **Check** the header (`error`, `timeout`, `denied=`, `bg=`, `sub=`), any `hint:`, and the result against the done criterion. A long reply ends in `...[truncated; full reply: PATH]`; read PATH when the start is not enough. Close gaps with `send`. *Done when* command output or file evidence backs every requirement, or a blocker is isolated.
 6. **Report** changes (file links), exact check results, and open decisions.
 
-For a multi-wave campaign, keep the plan and each wave's outcome in a campaign file, and start each wave in a fresh conversation that reads its plan. Before discovery repeats, or for a repo command that must outlive you, read [`references/task-companion.md`](references/task-companion.md); to measure routing, [`references/pilot.md`](references/pilot.md).
+For a multi-wave campaign, keep the plan and each wave's outcome in a campaign file, and start each wave in a fresh conversation that reads its plan. Before discovery repeats, for a repo command that must outlive you, or to have one command route a fix, run it, hand off at the context checkpoint and save its usage, read [`references/task-companion.md`](references/task-companion.md); to measure routing, [`references/pilot.md`](references/pilot.md).
 
 When a turn is denied, fails, times out, or won't end, read [`references/parallel-and-recovery.md`](references/parallel-and-recovery.md).
 
