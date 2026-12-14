@@ -29,7 +29,7 @@ A note is navigation: it tells a worker where to look. It is never a gate receip
 
 `job start ID -- ARGV` runs a repo command (a runner, gate, or build: the repo's own entry point, unchanged) once for ID, detached, without a shell. Name the ID for the command and the subject, such as `test-auth-a1b2c3`. Then run one blocking `job wait ID` as a background task; after an exit or a lost observer, the same `job wait ID` reattaches.
 
-- Reusing an ID never relaunches. A finished job whose checkout has changed is refused; start a new ID. `status` and `wait` print that drift as an `advisory:` line.
+- Reusing an ID never relaunches. The same ARGV in the same `--cwd` reports the existing job. A different ARGV or `--cwd`, a job with no recorded command identity, or a finished job whose checkout has changed is refused with exit 2; start a new ID. The job keeps only a length-prefixed SHA-256 digest of ARGV, never its text. `status` and `wait` print checkout drift as an `advisory:` line.
 - `succeeded` means the command exited 0, and `failed` means it exited nonzero, whatever its output says. Exit 124 from `wait` means the wait timed out while the command still runs.
 - `interrupted` means no exit status was recorded: the supervisor never started or vanished. Read the log, then start a new ID.
 

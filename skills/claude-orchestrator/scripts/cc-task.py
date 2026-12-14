@@ -11,7 +11,8 @@ directory: --dir, else $CC_TASK_DIR, else ${XDG_STATE_HOME:-~/.local/state}/cc-t
       Print the note and whether it is still fresh. Exit 0 fresh, 1 stale, 3 missing.
   job start ID [--cwd DIR] -- ARGV...
       Run ARGV (no shell) once for ID, detached. ID is the job's identity: name the command and what it checks.
-      Reusing an ID never launches again, and a finished job is refused once its checkout has changed.
+      Reusing an ID never launches again. It is refused (exit 2) for a different ARGV or --cwd, and for a
+      finished job once its checkout has changed.
   job wait ID [--timeout S]   /   job status ID
       State, the command's exit status, log path, and a short log excerpt on failure. Exit 0 succeeded, 1 failed
       (any nonzero command exit), 3 missing, 4 interrupted, 5 pending or running (status), 124 wait timed out
@@ -305,8 +306,18 @@ def note_check(args, root):
 
 
 # ---------------------------------------------------------------- jobs
-# A job directory holds meta.json (id, cwd, start checkout; never the command), lock (flocked by the live
-# supervisor), started.json, output.log and, once the command ends, exit.json.
+# A job directory holds meta.json (id, cwd, start checkout, argv digest; never the command text), lock (flocked
+# by the live supervisor), started.json, output.log and, once the command ends, exit.json.
+
+
+def argv_digest(argv):
+    """The command's identity: sha256 over the argument count and each argument length-prefixed, so ["a b"],
+    ["a", "b"] and ["ab", ""] all differ. The only trace of the command a job directory keeps outside its log."""
+    h = hashlib.sha256(b"argv\0%d\0" % len(argv))
+    for arg in argv:
+        raw = os.fsencode(arg)
+        h.update(b"%d\0" % len(raw) + raw)
+    return h.hexdigest()
 
 
 def job_checkout(cwd):
@@ -422,7 +433,8 @@ def job_start(args, root):
         raise Fail(2, "no such directory: %s" % cwd)
     jobs = private_dir(os.path.join(root, "jobs"))
     final = os.path.join(jobs, args.id)
-    meta = {"schema": SCHEMA, "id": args.id, "cwd": cwd, "checkout": job_checkout(cwd), "created": now()}
+    meta = {"schema": SCHEMA, "id": args.id, "cwd": cwd, "checkout": job_checkout(cwd), "created": now(),
+            "argv_sha256": argv_digest(args.argv)}
     staging = tempfile.mkdtemp(dir=jobs, prefix=".new-")
     write_atomic(os.path.join(staging, "meta.json"), meta)
     try:
@@ -431,7 +443,7 @@ def job_start(args, root):
         shutil.rmtree(staging, ignore_errors=True)
         if e.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR):
             raise
-        return reuse(args.id, final, cwd)
+        return reuse(args.id, final, cwd, args.argv)
     try:
         sup = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_supervise", final],
                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -453,10 +465,16 @@ def settled_start(job_id, jobdir):
     return 0 if state == "running" else EXIT_CODES[state]
 
 
-def reuse(job_id, jobdir, cwd):
+def reuse(job_id, jobdir, cwd, argv):
+    """Report the job already claimed under this id, only when it is the same command in the same cwd."""
     state, meta, _ = job_state(jobdir)
     if meta.get("cwd") != cwd:
         raise Fail(2, "job %s already ran in %s; use a new id" % (job_id, meta.get("cwd")))
+    recorded = meta.get("argv_sha256")
+    if not recorded:
+        raise Fail(2, "job %s has no recorded command identity; use a new id" % job_id)
+    if recorded != argv_digest(argv):
+        raise Fail(2, "job %s was started with a different command; use a new id" % job_id)
     drift = checkout_drift(meta) if state in ("succeeded", "failed", "interrupted") else None
     if drift:  # a finished result describes the old checkout; never hand it back as current
         raise Fail(2, "job %s already finished and its %s; use a new id to rerun it" % (job_id, drift))

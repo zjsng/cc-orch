@@ -99,8 +99,37 @@ class JobTests(Base):
         self.assertEqual(rc, 2, out)
         self.assertIn("already ran in", out)
         meta = json.loads((self.state / "jobs" / "gate" / "meta.json").read_text())
-        self.assertEqual(sorted(meta), ["checkout", "created", "cwd", "id", "schema"])
+        self.assertEqual(sorted(meta), ["argv_sha256", "checkout", "created", "cwd", "id", "schema"])
         self.assertEqual(len(meta["checkout"]["head"]), 40)
+
+    def test_reused_id_with_another_command_is_refused(self):
+        rc, out = self.run_task("job", "start", "same", "--", "true")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.run_task("job", "wait", "same", "--timeout", "20")[0], 0)
+        rc, out = self.run_task("job", "start", "same", "--", "false")
+        self.assertEqual(rc, 2, out)  # never the old success for a different command
+        self.assertIn("different command; use a new id", out)
+        self.assertNotIn("succeeded", out)
+        rc, out = self.run_task("job", "start", "same", "--", "true")
+        self.assertEqual(rc, 0, out)  # the same command still deduplicates
+        self.assertIn("not launching it again", out)
+        self.assertEqual(self.run_task("job", "start", "fresh-id", "--", "false")[0], 1)
+
+        for job_id, first, second in (("split", ["echo", "a b"], ["echo", "a", "b"]),
+                                      ("shift", ["echo", "ab", ""], ["echo", "a", "b"]),
+                                      ("empty", ["echo", ""], ["echo"])):
+            self.assertEqual(self.run_task("job", "start", job_id, "--", *first)[0], 0)
+            rc, out = self.run_task("job", "start", job_id, "--", *second)
+            self.assertEqual(rc, 2, (job_id, out))
+
+        meta_path = self.state / "jobs" / "same" / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        self.assertRegex(meta["argv_sha256"], "^[0-9a-f]{64}$")
+        del meta["argv_sha256"]  # a job claimed before the identity existed
+        meta_path.write_text(json.dumps(meta))
+        rc, out = self.run_task("job", "start", "same", "--", "true")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no recorded command identity; use a new id", out)
 
     def test_command_exit_124_is_not_a_wait_timeout(self):
         self.run_task("job", "start", "t", "--", "sh", "-c", "exit 124")
