@@ -49,6 +49,9 @@ jobs:
       - name: Test under ASan + UBSan
         run: make test-san
 
+      - name: Test the optional skill companion
+        run: python3 -B -m unittest discover -s tests -p 'test_task_*.py'
+
       - name: Lint install.sh
         run: |
           bash -n install.sh
