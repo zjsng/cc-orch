@@ -43,8 +43,14 @@ Expired refresh tokens now return 401 (src/api/session.ts:48) ...
   and follow-ups resume there.
 - **Watch or take over.** `tail NAME` streams a worker's progress in your terminal; `attach NAME` stops it and opens
   the same session in interactive `claude`, with the same directory and flags. Hosts can't restart it while you're in.
-- **Honest headers.** `[name] ok 3t 41.2s ctx=87k sub=1 denied=... bg=1 wt=...`: status, turns, time, context size,
-  subagents run, auto-mode denials, background tasks, and worktree. Failures add a `hint:` with the next move.
+- **Honest headers.** `[name] ok 3t 41.2s ctx=87k peak=140k in=12k read=1.2M out=8k sub=1 denied=... bg=1 wt=...`:
+  status, turns, time, context size (and its peak since spawn, when that is higher), this turn's tokens (fresh input
+  including cache writes, cache reads, output), subagents run, auto-mode denials, background tasks, and worktree.
+  Failures add a `hint:` with the next move; a context of 200k or more adds a handoff hint.
+- **Context guard (opt-in).** `--ctx-guard on` steers a worker once at 120k context tokens to keep context lean, and
+  once at 150k to write a handoff file at a natural checkpoint. See [Context guard](#context-guard).
+- **Token usage.** `cc-orch usage` sums tokens by worker, model and repo from the logs cc-orch already keeps. See
+  [Usage](#usage).
 - **Bounded output.** Replies over 4 KB print their first ~3 KB plus the path to the full text. Logs and long replies
   older than 7 days are swept on `spawn`, except those of live workers.
 
@@ -52,11 +58,11 @@ Expired refresh tokens now return 401 (src/api/session.ts:48) ...
 
 | | |
 |---|---|
-| Binary size | 56 KB stripped on macOS arm64 (`-Oz`, constants moved into `__DATA` to save a 16 KB `__TEXT` page); ~66 KB on Linux aarch64 (`-Os`, stripped) |
+| Binary size | 87 KB stripped on macOS arm64 (`-Oz`, constants moved into `__DATA` to save a 16 KB `__TEXT` page); ~66 KB on Linux aarch64 (`-Os`, stripped) |
 | Startup | ~1.7 ms for `cc-orch list` (hyperfine, Apple Silicon) |
 | Warm worker | ~300 MB resident: the `claude` process kept loaded by `--idle-ttl` |
 | Prompt caching | `--exclude-dynamic-system-prompt-sections` keeps every worker on one cached system prompt: turn 1 writes ~1.3k (8%) fewer cache tokens (Claude Code 2.1.337) |
-| Test suite | 36 end-to-end tests against a fake `claude`: ~18 s on macOS, ~7 s on Linux |
+| Test suite | 47 end-to-end tests against a fake `claude`: ~18 s on macOS, ~7 s on Linux |
 
 ## Install
 
@@ -137,13 +143,69 @@ Pass long briefs on stdin with a quoted heredoc (`<<'EOF'`) so `$` and backticks
 | `stop NAME` | End it; `send` resumes it later. Returns as soon as the host has the request |
 | `stop --all [--cwd DIR]` | Stop every running or warm worker, optionally only DIR's |
 | `log NAME` | Friction counts across all its logs, then the latest log's results, errors, rate limits, and stderr |
+| `usage [NAME]` | Tokens by worker, model and repo from the logs; filters below |
 
 Common flags for `spawn` and `send`: `--cwd DIR`, `--model M` (`opus`), `--effort low|medium|high|xhigh|max`
 (`high`), `--timeout SECS` (7200; 0 = none), `--idle-ttl SECS` (0), `--ro`, `--diff [RANGE]`, `--tools LIST`,
-`--allow-agents`, `--add-dir DIR`, `--append-system-prompt TEXT`, `--prompt-file FILE`, `--trace N`. Spawn only:
+`--allow-agents`, `--add-dir DIR`, `--append-system-prompt TEXT`, `--prompt-file FILE`, `--trace N`,
+`--ctx-guard on|off|ADVICE[,CHECKPOINT]`. Spawn only:
 `--worktree [NAME]`, `--resume SESSION_ID`. Run `cc-orch --help` for all of them.
 
 Exit codes: 0 ok, stopped, or steered; 1 error; 2 usage; 124 timeout; 127 `claude` not found.
+
+`status NAME` adds a line with the session's totals since spawn:
+`usage: ctx=90k peak=160k calls=41 in=30k (writes 25k) read=3.1M out=22k`.
+
+### Context guard
+
+Off by default. Turn it on per worker with `--ctx-guard on` (120k, 150k), set your own thresholds in thousands of
+tokens with `--ctx-guard 100,140` (or `--ctx-guard 100` for the advice alone), or default it for every `spawn` with
+`CLAUDE_ORCHESTRATOR_CTX_GUARD=on`. The setting is saved with the worker; `send --ctx-guard off` turns it off.
+
+```sh
+cc-orch spawn big-refactor --ctx-guard on --cwd ~/src/app "Split the billing module..."
+```
+
+- At the first level, the worker gets one steer: keep going, read line ranges instead of whole files, keep command
+  output short. At the second, it gets one steer to write a short handoff file (goal, done, next steps, open
+  questions, key paths) at a natural checkpoint and name it in its reply. A jump past both sends only the second.
+- Steers use the same path as `send` mid-turn, and only right after a top-level tool call, when the turn is sure to
+  go on. The guard never interrupts, never stops work or background jobs, never writes to an idle session (which
+  would start a turn), and queues behind your own steers without replacing them.
+- Context is the size of the worker's latest top-level request. Subagent requests and events without counters are
+  ignored. Each level is sent once per session, also across resumes and repeated stream events; `status` and `tail`
+  show `[ctx] advice at 125k` and `[ctx] checkpoint at 151k`.
+- The header's `ctx>=200k` handoff hint after the turn stays, with or without the guard.
+
+### Usage
+
+```sh
+cc-orch usage                          # every worker in the logs, biggest first
+cc-orch usage fix-login --today        # one worker, logs written since midnight
+cc-orch usage --week --task review     # workers whose names start with "review"
+cc-orch usage --repo ~/src/app --top 5 --json
+cc-orch usage --repo-name app          # by the REPO column, for deleted worktrees
+```
+
+Rows are worker, model and repo, sorted by total tokens: CALLS (API requests), FRESH (uncached input plus cache
+writes), WRITES (cache writes alone), READ (cache reads), OUT (output), and PEAK (largest context). `--json` prints
+`{"logs", "rows": [{"name", "model", "repo", "calls", "fresh_input", "input", "cache_creation", "cache_read",
+"output", "peak", "partial_turns"}], "more", "total"}`. There are no prices.
+
+- Tokens come from each turn's `result` event, which Claude Code totals itself. The counters on assistant events can
+  stop short even on a request's last block (one real log summed 280 output tokens there, against 16,960 in its
+  result), so they only give CALLS and PEAK. Each request counts once by message id and each result once by uuid, so
+  streamed blocks, replayed transcripts and resumed sessions don't double count. A result that ran no turns and is no
+  error repeats the one before it and is skipped; an interrupted turn's result counts.
+- A turn with requests but no result (crashed, stopped, or still running) is partial: its CALLS and PEAK count, its
+  tokens are missing, and the text output says how many such turns there are (`partial_turns` in JSON). A last line
+  cut short is skipped.
+- A turn's model is that of its last top-level request; subagent requests count with it. Data goes back as far as logs
+  are kept (7 days). `--today` and `--week` pick logs by their last write, so a log that spans midnight counts whole.
+- `--repo DIR` is exact: it matches logs whose directory is in DIR's repo, or is DIR or below it, even if that
+  directory is gone; a DIR that no longer exists must be absolute. A worktree outside its repo has no link back once
+  deleted, so its REPO column shows the worktree's own folder name. `--repo-name NAME` matches the REPO column and
+  finds those, but it is approximate: two repos with the same folder name match together.
 
 ## Using it from a host agent
 

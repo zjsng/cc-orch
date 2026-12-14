@@ -39,6 +39,23 @@ def wait_until(check, timeout=10.0, what="condition"):
     raise AssertionError("timed out waiting for " + what)
 
 
+def req(mid, ctx, tool=True, nested=False, out=1, model="opus-x", text=None, usage=True):
+    """A fake script line: one streamed assistant block of request `mid` with `ctx` context tokens."""
+    content = ([{"type": "text", "text": text}] if text else []) + (
+        [{"type": "tool_use", "id": "t_" + mid, "name": "Read", "input": {"file_path": "x"}}] if tool else [])
+    ev = {"type": "assistant", "message": {"id": mid, "model": model, "content": content}}
+    if usage:
+        ev["message"]["usage"] = {"input_tokens": 2, "cache_creation_input_tokens": 0,
+                                  "cache_read_input_tokens": ctx - 2, "output_tokens": out}
+    if nested:
+        ev["parent_tool_use_id"] = "toolu_parent"
+    return "@emit " + json.dumps(ev)
+
+
+def script(*lines):
+    return "\n".join(lines) + "\n"
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cc-orch-test-")).resolve()
@@ -612,6 +629,181 @@ class Worktrees(Case):
         self.fails(2, "'w' works in its worktree", "send", "w", "--cwd", self.make_repo("other"), "x")
         self.assertIn("--worktree only works with spawn", self.run_cc("send", "w", "--worktree", "x", "y").stderr)
         self.assertEqual([l.split()[0] for l in self.ok("list", "--cwd", tree).splitlines()], ["w"])
+
+
+class ContextGuard(Case):
+    def user_texts(self):
+        return [e["text"] for e in self.events("user")]
+
+    def test_off_by_default(self):
+        out = self.spawn("w", script("x", req("m1", 130000), "@sleep 0.5"))
+        self.assertRegex(out.splitlines()[0], r" ctx=130k$")
+        self.assertEqual(len(self.user_texts()), 1)
+
+    def test_advises_once_then_checkpoints_and_survives_resume(self):
+        out = self.spawn("w", script("go", req("m1", 125000), req("m1", 125000), "@sleep 1", req("m2", 126000),
+                                     "@sleep 0.5", req("m3", 151000), "@sleep 1"), "--ctx-guard", "on")
+        texts = self.user_texts()
+        self.assertEqual(len(texts), 3, texts)
+        self.assertIn("about 125k tokens", texts[1])
+        self.assertIn("No reply needed", texts[1])
+        self.assertIn("about 151k tokens", texts[2])
+        self.assertIn("handoff", texts[2])
+        self.assertEqual(self.events("interrupt"), [])
+        self.assertEqual(self.header(out)["status"], "ok")
+        self.assertRegex(out.splitlines()[0], r" ctx=151k$")
+        self.assertEqual(out.count("steer: [cc-orch]"), 2, out)
+        status = self.ok("status", "w")
+        self.assertIn("[ctx] advice at 125k", status)
+        self.assertIn("[ctx] checkpoint at 151k", status)
+        self.wait_exited("w")
+        out = self.ok("send", "w", input=script("more", req("m4", 160000), "@sleep 0.5"))
+        self.assertEqual(len(self.events("start")), 2)
+        self.assertIsNotNone(self.flag(self.argv(), "--resume"))
+        self.assertEqual(len(self.user_texts()), 4, self.user_texts())
+        self.assertNotIn("[cc-orch]", out)
+
+    def test_a_jump_past_both_sends_only_the_checkpoint(self):
+        self.spawn("w", script("go", req("m1", 170000), "@sleep 1"), "--ctx-guard", "100,140")
+        texts = self.user_texts()
+        self.assertEqual(len(texts), 2, texts)
+        self.assertIn("handoff", texts[1])
+
+    def test_ignores_nested_missing_counters_and_a_final_answer(self):
+        out = self.spawn("w", script("go", req("n1", 190000, nested=True), req("m0", 0, usage=False), "@sleep 0.5",
+                                     req("m1", 130000, tool=False, text="all done")),
+                         "--ctx-guard", "on", "--idle-ttl", "5")
+        self.assertRegex(out.splitlines()[0], r" ctx=130k($| )")
+        self.assertNotIn("peak=", out.splitlines()[0])
+        time.sleep(1)  # warm and idle: nothing may start a turn of its own
+        self.assertEqual(len(self.user_texts()), 1, self.user_texts())
+        self.assertEqual(len(self.events("start")), 1)
+        self.assertNotIn("[ctx]", self.ok("status", "w"))
+
+    def test_keeps_human_steers(self):
+        p = self.start("spawn", "w", "--cwd", self.repo, "--ctx-guard", "on",
+                       input=script("go", req("m1", 125000), "@sleep 2"))
+        self.wait_for_message("about 125k")
+        self.ok("send", "w", "human note")
+        code, out, err = self.finish(p)
+        self.assertEqual(code, 0, err)
+        self.assertIn("steer: human note", out)
+        self.assertIn("steer: [cc-orch] Your context", out)
+        self.assertEqual(self.events("interrupt"), [])
+
+    def test_flag_env_and_validation(self):
+        for bad in ("150,120", "abc", "0", "120,"):
+            self.fails(2, "--ctx-guard takes on, off", "spawn", "w", "--cwd", self.repo, "--ctx-guard", bad, "x")
+        self.fails(2, "--ctx-guard only works with spawn and send", "status", "w", "--ctx-guard", "on")
+        env = dict(self.env, CLAUDE_ORCHESTRATOR_CTX_GUARD="100")
+        self.ok("spawn", "w", "--cwd", self.repo, input=script("go", req("m1", 170000), "@sleep 1"), env=env)
+        texts = self.user_texts()
+        self.assertEqual(len(texts), 2, texts)
+        self.assertIn("No reply needed", texts[1])
+        self.ok("send", "w", "--ctx-guard", "off", input=script("again", req("m2", 300000), "@sleep 0.5"))
+        self.assertEqual(len(self.user_texts()), 3)
+
+
+class UsageReport(Case):
+    def usage(self, *args):
+        return json.loads(self.ok("usage", "--json", *args))
+
+    def test_results_carry_the_tokens(self):
+        # Real logs: assistant counters summed to 280 output tokens where the result said 16,960.
+        lines = ["work"]
+        for i in range(33):
+            lines += [req("m%02d" % i, 20000 + i * 1000, out=3), req("m%02d" % i, 20000 + i * 1000, out=8)]
+        lines += ["@usage 100 2000 300000 16960", "@zero-turn"]
+        out = self.spawn("a", script(*lines))
+        self.assertRegex(out.splitlines()[0], r" ctx=52k in=2k read=300k out=16k$")
+        u = self.usage()
+        self.assertEqual(len(u["rows"]), 1)
+        self.assertEqual(u["total"], {"partial_turns": 0, "calls": 33, "fresh_input": 2100, "input": 100,
+                                      "cache_creation": 2000, "cache_read": 300000, "output": 16960, "peak": 52000})
+        self.assertEqual((u["rows"][0]["name"], u["rows"][0]["model"], u["rows"][0]["repo"]), ("a", "opus-x", "repo"))
+        self.assertRegex(self.ok("status", "a"), r"usage: ctx=52k peak=52k calls=33 in=2k \(writes 2k\) read=300k out=16k")
+
+    def test_replays_resumes_interrupts_and_partial_turns(self):
+        self.spawn("a", script("one", req("m1", 50000), "@result-uuid R1", "@usage 10 0 40000 70"))
+        self.wait_exited("a")
+        # A resumed session replays the earlier request and result: neither counts again.
+        self.ok("send", "a", input=script("two", req("m1", 50000), "@result-uuid R1", "@usage 10 0 40000 70"))
+        self.ok("send", "a", input=script("three", req("m2", 60000), req("s1", 90000, nested=True, model="haiku-x"),
+                                          "@usage 5 100 55000 30"))
+        p = self.start("spawn", "b", "--cwd", self.repo, input=script("long", req("b1", 30000), "@usage 7 0 1000 9",
+                                                                       "@sleep 30"))
+        self.wait_for_message("long")
+        self.ok("send", "b", "--interrupt", "pivot")
+        self.assertEqual(self.finish(p)[0], 0)
+        (self.state / "l" / "c-100-1.jsonl").write_text(
+            json.dumps({"type": "system", "subtype": "init", "cwd": str(self.repo), "model": "opus-x"}) + "\n" +
+            req("c1", 80000)[6:] + "\n" + '{"type":"assistant","message":{"id":"c2","usage":{"input_tok')
+        u = self.usage()
+        rows = {r["name"]: r for r in u["rows"]}
+        self.assertEqual((rows["a"]["calls"], rows["a"]["output"], rows["a"]["fresh_input"], rows["a"]["peak"]),
+                         (3, 100, 115, 60000))
+        self.assertEqual((rows["b"]["output"], rows["b"]["partial_turns"]), (9, 0))
+        self.assertEqual((rows["c"]["calls"], rows["c"]["output"], rows["c"]["partial_turns"]), (1, 0, 1))
+        self.assertEqual(u["total"]["partial_turns"], 1)
+        self.assertIn("partial: 1 turn without a result", self.ok("usage"))
+
+    def test_filters_and_misuse(self):
+        self.assertEqual(self.ok("usage"), "(no usage found)\n")
+        other = self.make_repo("other")
+        self.spawn("alpha-1", script("x", req("a1", 10000), "@usage 1 0 0 1"))
+        self.spawn("alpha-2", script("x", req("a2", 10000), "@usage 1 0 0 2"), cwd=other)
+        self.spawn("beta", script("x", req("b1", 10000), "@usage 1 0 0 300"))
+        names = lambda u: sorted(r["name"] for r in u["rows"])
+        self.assertEqual(names(self.usage("--task", "alpha")), ["alpha-1", "alpha-2"])
+        self.assertEqual(names(self.usage("beta")), ["beta"])
+        self.assertEqual(names(self.usage("--repo", other)), ["alpha-2"])
+        top = self.usage("--top", "1")
+        self.assertEqual((names(top), top["more"], top["total"]["output"]), (["beta"], 2, 303))
+        old = time.time() - 2 * 86400
+        for f in (self.state / "l").glob("alpha-1-*.jsonl"):
+            os.utime(f, (old, old))
+        self.assertEqual(names(self.usage("--today")), ["alpha-2", "beta"])
+        self.assertEqual(len(self.usage("--week")["rows"]), 3)
+        text = self.ok("usage", "--top", "2")
+        self.assertRegex(text, r"(?m)^NAME +MODEL +REPO +CALLS")
+        self.assertRegex(text, r"(?m)^\(\+1 more rows")
+        self.assertRegex(text, r"(?m)^total ")
+        self.fails(2, "only work with usage", "status", "beta", "--json")
+        self.fails(2, "--today or --week", "usage", "--today", "--week")
+
+    def test_repo_filters_after_worktrees_are_deleted(self):
+        self.spawn("wt", script("x", req("w1", 10000), "@usage 1 0 0 5"), "--worktree", "tmp")
+        self.git(self.repo, "worktree", "remove", "--force", str(self.repo / ".claude" / "worktrees" / "tmp"))
+        gone = self.tmp / "elsewhere" / "wasm-client"  # a worktree outside its repo, since deleted
+        (self.state / "l" / "old-100-1.jsonl").write_text(
+            json.dumps({"type": "system", "subtype": "init", "cwd": str(gone)}) + "\n" + req("o1", 10000)[6:] + "\n" +
+            json.dumps({"type": "result", "num_turns": 1, "uuid": "R-old", "usage": {"input_tokens": 1,
+                        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 7}}) + "\n")
+        names = lambda u: sorted((r["name"], r["repo"]) for r in u["rows"])
+        self.assertEqual(names(self.usage("--repo", self.repo)), [("wt", "repo")])
+        self.assertEqual(names(self.usage("--repo-name", "repo")), [("wt", "repo")])
+        self.assertEqual(names(self.usage("--repo-name", "wasm-client")), [("old", "wasm-client")])
+        self.assertEqual(names(self.usage("--repo", self.tmp / "elsewhere")), [("old", "wasm-client")])
+        self.fails(2, "not both", "usage", "--repo", self.repo, "--repo-name", "repo")
+        self.fails(2, "only work with usage", "status", "wt", "--repo-name", "repo")
+
+
+class Upgrade(Case):
+    def test_a_0_1_0_worker_file_still_loads_and_resumes(self):
+        self.spawn("w", script("x", req("m1", 40000), "@usage 1 0 0 1"))
+        self.wait_exited("w")
+        sid = self.sid("w")
+        f = self.state / "w" / "w"
+        data = f.read_bytes()
+        f.write_bytes(b"ccorch1\0" + data[8:5592] + data[5656:])  # the 0.1.0 layout: no usage fields
+        status = self.ok("status", "w")
+        self.assertIn("sid=" + sid, status)
+        self.assertNotIn("usage:", status)
+        self.assertIn("done: again", self.ok("send", "w", "again"))
+        self.assertEqual(self.flag(self.argv(), "--resume"), sid)
+        self.wait_exited("w")
+        self.assertEqual(f.read_bytes()[:8], b"ccorch2\0")
+        self.assertIn("--model", self.ok("status", "w") + str(self.argv()))
 
 
 class Retention(Case):

@@ -96,7 +96,8 @@ static size_t strlcat(char *d, const char *s, size_t cap) {
 #define TIDY(...)
 #endif
 
-#define MAGIC "ccorch1"  // change whenever the layout of Worker or Req changes; that orphans running workers
+#define MAGIC "ccorch2"  // change whenever the layout of Worker or Req changes; load() reads the previous one
+#define MAGIC1 "ccorch1"  // 0.1.0: Worker ended at `use`
 #define RING 32
 #define STEPS 64     // most trace lines kept per turn
 #define STEP 96      // bytes per trace line with its newline, so the default 6 fit in 600
@@ -108,7 +109,12 @@ static size_t strlcat(char *d, const char *s, size_t cap) {
 #define REPLY_MAX 4096        // longer replies go to r/ and print only their start
 #define REPLY_HEAD 3000
 #define HANDOFF 200000        // context tokens past which the header suggests a fresh worker
+#define GUARD "120,150"       // --ctx-guard on: thousands of context tokens for the advice and the checkpoint
 #define RETAIN (7 * 86400)
+
+// Tokens from results (in: uncached input; made: cache writes; fresh input is in + made); calls and peak (the largest
+// top-level context) from requests. See spent and requested.
+typedef struct { long long in, made, read, out, calls, peak; } Usage;
 
 typedef struct {
   char magic[8], st[12], sid[40], log[116];
@@ -119,9 +125,12 @@ typedef struct {
   time_t since;
   unsigned head;
   struct { time_t t; char s[120]; } ring[RING];
+  Usage use;    // since spawn; new in ccorch2, so everything before it is the old layout
+  long ctx;     // context size of the latest top-level request
+  int advised;  // --ctx-guard steers sent this session: 1 advice, 2 checkpoint
 } Worker;  // followed in the file by saved flags: "--cwd\0DIR\0--model\0opus\0...worktree\0DIR\0branch\0B\0"
 #if defined(__LP64__) || defined(_LP64)
-_Static_assert(sizeof(Worker) == 5592, "Worker's layout changed: change MAGIC too, then update this size");
+_Static_assert(sizeof(Worker) == 5656 && offsetof(Worker, use) == 5592, "Worker's layout changed: change MAGIC too, then update this size");
 #endif
 
 typedef struct {
@@ -295,6 +304,87 @@ static void one_line(char *s) {  // squeeze whitespace and control bytes to sing
   cut8(s);
 }
 
+// ---- Usage. Token totals come only from `result` events: Claude Code's assistant events can carry partial counters
+// even on a request's last block (one real log summed 280 output tokens there against 16,960 in its result). Assistant
+// events give only the number of requests and the context size. Both repeat: a request's usage comes with each block
+// it streams, and a replayed or resumed transcript can repeat a result. So requests count once per message id and
+// results once per uuid; a result that ran no turns and is no error repeats the one before it (after a background
+// subagent answers), so it never counts. A result interrupted mid-turn still counts what it spent.
+
+static long context(const char *usage) {  // tokens in one request: the session's context size
+  return atol(get(usage, "input_tokens")) + atol(get(usage, "cache_creation_input_tokens")) +
+         atol(get(usage, "cache_read_input_tokens"));
+}
+
+static char (*seen)[56];  // ids counted so far: open addressing, "" is a free slot
+static size_t seen_n, seen_cap;
+
+static char *slot(const char *id) {
+  unsigned h = 2166136261u;  // FNV-1a
+  for (const char *p = id; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+  size_t i = h & (seen_cap - 1);
+  while (*seen[i] && strcmp(seen[i], id)) i = (i + 1) & (seen_cap - 1);
+  return seen[i];
+}
+
+static int first(const char *v) {  // 1 the first time the JSON string at v is seen, or if it is missing or empty
+  char id[56];
+  text(id, sizeof id, v);
+  if (!*id) return 1;
+  if (2 * (seen_n + 1) > seen_cap) {
+    char(*was)[56] = seen;
+    size_t old = seen_cap;
+    seen_cap = old ? 2 * old : 256;
+    seen = memset(grow(NULL, seen_cap * sizeof *seen), 0, seen_cap * sizeof *seen);
+    for (size_t i = 0; i < old; i++)
+      if (*was[i]) strcpy(slot(was[i]), was[i]);
+    free(was);
+  }
+  char *s = slot(id);
+  if (*s) return 0;
+  strcpy(s, id);
+  seen_n++;
+  return 1;
+}
+
+static Usage requested(const char *msg, int nested) {  // msg: an assistant event's message. Its request, if new.
+  const char *u = get(msg, "usage");
+  Usage d = {0};
+  if (*u != '{' || !context(u)) return d;  // no counters
+  d.calls = first(get(msg, "id"));
+  d.peak = nested ? 0 : context(u);  // a subagent's request costs, but is not this session's context
+  return d;
+}
+
+static int spent(const char *p, Usage *d) {  // p: a result event. 1 with its tokens in d if they count.
+  static const char *const keys[] = {"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                                     "output_tokens"};
+  const char *u = get(p, "usage");
+  long long *to[] = {&d->in, &d->made, &d->read, &d->out};
+  int any = 0;
+  memset(d, 0, sizeof *d);
+  for (int i = 0; i < 4; i++) {
+    const char *v = get(u, keys[i]);
+    if (*v >= '0' && *v <= '9') *to[i] = atoll(v), any |= *to[i] > 0;
+  }
+  return any && (atoi(get(p, "num_turns")) || *get(p, "is_error") == 't') && first(get(p, "uuid"));
+}
+
+static void add(Usage *t, Usage d) {
+  t->in += d.in, t->made += d.made, t->read += d.read, t->out += d.out, t->calls += d.calls;
+  if (d.peak > t->peak) t->peak = d.peak;
+}
+
+static const char *qty(long long n) {  // 950, 12k, 1.2M; valid for the next seven calls
+  static char b[8][16];
+  static int k;
+  char *d = b[k++ & 7];
+  if (n < 1000) snprintf(d, 16, "%lld", n);
+  else if (n < 1000000) snprintf(d, 16, "%lldk", n / 1000);
+  else snprintf(d, 16, "%.1fM", n / 1e6);
+  return d;
+}
+
 static const char *o_cwd;
 static char tree[PATH_MAX], branch[256];  // the worktree claude runs in, or ""
 
@@ -334,9 +424,11 @@ static void describe(char *d, size_t cap, const char *tool, const char *input) {
 // ---- Options and saved worker state
 
 static const char *o_model, *o_effort, *o_tools, *o_system, *o_dir[64];                     // saved with the worker
+static const char *o_guard;                                                                 // saved with the worker
 static const char *o_state, *o_resume, *o_worktree, *o_budget, *o_file, *o_diff;            // this run only
+static const char *o_repo, *o_repo_name, *o_task;                                           // usage
 static int o_dirs, o_fork, o_interrupt, o_raw, o_ro, o_all, o_timeout = -1, o_ttl = -1, o_events = 12, o_limit = 20;
-static int o_tail = 5, o_trace = 6, o_follow, o_agents;
+static int o_tail = 5, o_trace = 6, o_follow, o_agents, o_today, o_week, o_json, o_top = 20;
 
 static Worker w;
 static char *saved_buf, cfg[65536];
@@ -348,12 +440,24 @@ static int worker_open(int flags) {
   return open(p, flags | O_CLOEXEC, 0600);
 }
 
-static int load(int fd) {
+// Read w/NAME's Worker into w; returns its size in the file, or 0. A 0.1.0 file has a shorter Worker: it reads with the
+// new fields zeroed, and the next boot rewrites it in the new layout, so upgrading keeps every worker.
+static size_t read_worker(int fd) {
+  ssize_t n = fd < 0 ? -1 : pread(fd, &w, sizeof w, 0);
+  if (n < (ssize_t)offsetof(Worker, use)) return 0;
+  size_t size = !memcmp(w.magic, MAGIC, 8) ? sizeof w : !memcmp(w.magic, MAGIC1, 8) ? offsetof(Worker, use) : 0;
+  if (n < (ssize_t)size) return 0;
+  memset((char *)&w + size, 0, sizeof w - size);
+  return size;
+}
+
+static int load(int fd) {  // w and its saved flags
   struct stat s;
-  if (fd < 0 || pread(fd, &w, sizeof w, 0) != sizeof w || memcmp(w.magic, MAGIC, 8) || fstat(fd, &s)) return 0;
-  saved_len = s.st_size - sizeof w;
+  size_t size = read_worker(fd);
+  if (!size || fstat(fd, &s) || (size_t)s.st_size < size) return 0;
+  saved_len = s.st_size - size;
   saved_buf = grow(saved_buf, saved_len + 1);
-  if (pread(fd, saved_buf, saved_len, sizeof w) != (ssize_t)saved_len) return 0;
+  if (pread(fd, saved_buf, saved_len, size) != (ssize_t)saved_len) return 0;
   saved_buf[saved_len] = 0;
   return 1;
 }
@@ -434,10 +538,12 @@ static const char *base(const char *path) {
   return s && s[1] ? s + 1 : path;
 }
 
-static int inside(const char *dir) {  // --cwd's filter
-  size_t n = strlen(o_cwd);
-  return dir && !strncmp(dir, o_cwd, n) && (!dir[n] || dir[n] == '/' || n == 1);
+static int under(const char *dir, const char *top) {  // dir is top or below it
+  size_t n = strlen(top);
+  return dir && !strncmp(dir, top, n) && (!dir[n] || dir[n] == '/' || n == 1);
 }
+
+static int inside(const char *dir) { return under(dir, o_cwd); }  // --cwd's filter
 
 static int in_scope(void) {
   const char *cwd = saved("--cwd", 0);
@@ -491,7 +597,8 @@ static char *queue, *result, why[96];           // bytes waiting for claude's st
 static size_t queue_len, queue_cap;
 static int got_result, failed, refused, api, turns;
 static int subs, subs_base;                     // subagents this claude has spawned: in all, and before this turn
-static long ctx;                                // tokens in the latest request: the session's context size
+static Usage turn_use;                          // this turn's requests
+static long guard_at[2];                        // --ctx-guard: context sizes for the advice and the checkpoint; 0 = off
 static struct { int kind, more; char s[STEP]; } trace[STEPS + 1];  // this turn's digest, with room for one extra
 static int steps, steps_max, omitted;
 static char intent[111];                        // visible text that no tool call has followed yet
@@ -828,14 +935,17 @@ static void finish(void) {  // answer the waiting client
   if (waiter >= 0) {
     int code = !ended ? bad : strcmp(ended, "timeout") ? 0 : 124;
     dprintf(waiter, "%c[%s] %s %dt %.1fs", code, name, ended ? ended : bad ? "error" : "ok", turns, now() - started);
-    if (ctx >= 10000) dprintf(waiter, " ctx=%ldk", ctx / 1000);
+    if (W->ctx >= 10000) dprintf(waiter, " ctx=%ldk", W->ctx / 1000);
+    if (W->use.peak >= 10000 && W->use.peak / 1000 > W->ctx / 1000) dprintf(waiter, " peak=%lldk", W->use.peak / 1000);
+    if (turn_use.in | turn_use.made | turn_use.read | turn_use.out)
+      dprintf(waiter, " in=%s read=%s out=%s", qty(turn_use.in + turn_use.made), qty(turn_use.read), qty(turn_use.out));
     if (subs > subs_base) dprintf(waiter, " sub=%d", subs - subs_base);
     if (*why && !ended) dprintf(waiter, " %s", why);
     if (*W->denied) dprintf(waiter, " denied=%s", W->denied);
     if (bg && !closing) dprintf(waiter, " bg=%d", bg);
     dprintf(waiter, "%s\n", tree_text(tree, branch));
     if (bad && !ended && hint()) dprintf(waiter, "hint: %s\n", hint());
-    if (ctx >= HANDOFF)
+    if (W->ctx >= HANDOFF)
       dprintf(waiter, "hint: ctx>=%dk; give the next phase to a fresh worker, briefed with a handoff file\n", HANDOFF / 1000);
     print_trace();
     char tail[1200];
@@ -857,9 +967,24 @@ static void settle(int task_ended) {
   done_at = now() + (pending ? 2 * GRACE : bg ? BG_WAIT : task_ended ? 2 : 0);
 }
 
-static long context(const char *usage) {
-  return atol(get(usage, "input_tokens")) + atol(get(usage, "cache_creation_input_tokens")) +
-         atol(get(usage, "cache_read_input_tokens"));
+static const char *const STEER[2] = {
+    "[cc-orch] Your context is now about %ldk tokens. Carry on with the task; to keep it lean, read line ranges or "
+    "grep instead of whole files, and keep command output short. No reply needed.",
+    "[cc-orch] Your context is now about %ldk tokens. Carry on to a natural checkpoint, then write a short handoff "
+    "file (goal, done, next steps, open questions, key paths) and name it in your final reply, so a fresh worker can "
+    "take over. Do not cancel running work or background jobs for this."};
+
+// --ctx-guard: steer once per level, right after a top-level tool call, while the turn is sure to go on. It never
+// interrupts, and never writes to an idle session, which would start a turn of its own. W->advised outlives the host,
+// so a resumed session is not told again; a jump past both levels sends only the checkpoint.
+static void guard(void) {
+  int level = guard_at[1] && W->ctx >= guard_at[1] ? 2 : guard_at[0] && W->ctx >= guard_at[0] ? 1 : 0;
+  if (level <= W->advised || waiter < 0 || closing || idle) return;
+  char m[512];
+  W->advised = level;
+  note("[ctx] %s at %ldk", level == 1 ? "advice" : "checkpoint", W->ctx / 1000);
+  say(m, snprintf(m, sizeof m, STEER[level - 1], W->ctx / 1000));
+  flush_queue();
 }
 
 static void on_result(const char *p) {
@@ -870,7 +995,10 @@ static void on_result(const char *p) {
   if (got_result && !atoi(get(p, "num_turns")) && *get(p, "is_error") != 't') return;
   const char *last = "";
   EACH(o, get(get(p, "usage"), "iterations")) last = o;  // the final request
-  if (context(last)) ctx = context(last);
+  if (context(last)) W->ctx = context(last);
+  if (W->ctx > W->use.peak) W->use.peak = W->ctx;
+  Usage d;
+  if (spent(p, &d)) add(&turn_use, d), add(&W->use, d);
   if (*intent && intent_head == W->head) W->head--;  // that text was the answer, not a note
   *intent = 0;
   const char *v = get(p, "result");
@@ -943,8 +1071,10 @@ static void on_event(const char *p) {
   } else if (is(type, "assistant")) {
     // Only visible text and tool calls. Subagent calls show in `status` but would swamp the digest.
     int nested = *get(p, "parent_tool_use_id") == '"', error = *get(p, "error") == '"';
-    long c = nested ? 0 : context(get(get(p, "message"), "usage"));
-    if (c) ctx = c;
+    Usage d = requested(get(p, "message"), nested);
+    if (d.peak) W->ctx = (long)d.peak;
+    add(&W->use, d);
+    add(&turn_use, d);
     EACH(b, get(get(p, "message"), "content")) {
       if (is(get(b, "type"), "tool_use")) {
         v = get(b, "name");
@@ -955,6 +1085,7 @@ static void on_event(const char *p) {
         if (*intent) step(NOTE, intent);
         *intent = 0;
         step(is(v, "Read") || is(v, "Grep") || is(v, "Glob") || is(v, "WebSearch") || is(v, "WebFetch") ? LOOKUP : TOOL, s);
+        guard();
       } else if (!nested && is(get(b, "type"), "text")) {
         text(s, sizeof intent, get(b, "text"));
         one_line(s);
@@ -1055,6 +1186,7 @@ static void serve(void) {
   started = now();
   timeout_at = r.timeout ? started + r.timeout : INFINITY;
   got_result = failed = refused = api = turns = steps = omitted = 0;
+  memset(&turn_use, 0, sizeof turn_use);
   subs_base = subs;
   steps_max = r.trace < STEPS ? r.trace : STEPS;
   *intent = why[0] = W->denied[0] = W->last[0] = 0;
@@ -1279,7 +1411,7 @@ static int relay(int s) {  // print the reply and return its exit code
 }
 
 static void boot(int fd, int fresh) {  // we hold the lock; the forked host inherits it
-  if (fresh || pread(fd, &w, sizeof w, 0) != sizeof w) memset(&w, 0, sizeof w);
+  if (fresh || !read_worker(fd)) memset(&w, 0, sizeof w);
   if (fresh && o_resume) strlcpy(w.sid, o_resume, sizeof w.sid);
   workdir();
   if (!fresh && !*w.sid) die(1, "'%s' has no saved session; start it with spawn", name);
@@ -1401,6 +1533,21 @@ static void sweep(void) {  // delete l/ and r/ files older than RETAIN that no l
   free(live);
 }
 
+// --ctx-guard: "on", "off", or "ADVICE[,CHECKPOINT]" in thousands of tokens. Sets guard_at for the host; returns the
+// form to save with the worker, or NULL for off.
+static const char *guard_flag(const char *v, const char *from) {
+  long a = 0, c = 0;
+  int end = 0;
+  guard_at[0] = guard_at[1] = 0;
+  if (!v || !*v || !strcmp(v, "off")) return NULL;
+  if (!strcmp(v, "on")) v = GUARD;
+  if (sscanf(v, "%ld%n,%ld%n", &a, &end, &c, &end) < 1 || v[end] || a < 1 || a > 100000 || c < 0 || c > 100000 ||
+      (c && c < a))
+    die(2, "%s takes on, off, or ADVICE[,CHECKPOINT] in thousands of tokens (on = %s), not '%.40s'", from, GUARD, v);
+  guard_at[0] = a * 1000, guard_at[1] = c * 1000;
+  return v;
+}
+
 static int cmd_turn(int fresh, char *msg, size_t len) {
   int fd = worker_open(fresh ? O_RDWR | O_CREAT : O_RDWR), booted = 0, s;
   const char *protocol = NULL, *rule = NULL, *snapshot = NULL, *agents = NULL;
@@ -1458,6 +1605,10 @@ static int cmd_turn(int fresh, char *msg, size_t len) {
   pack("read-only", rule);
   pack("--append-system-prompt", o_system);
   for (int i = 0; i < o_dirs; i++) pack("--add-dir", o_dir[i]);
+  // Not a claude flag, but saved like one: send keeps it, and changing it gives the next turn a host that knows.
+  const char *from = o_guard ? "--ctx-guard" : fresh ? "CLAUDE_ORCHESTRATOR_CTX_GUARD" : "saved ctx-guard";
+  if (!o_guard) o_guard = fresh ? getenv("CLAUDE_ORCHESTRATOR_CTX_GUARD") : saved("ctx-guard", 0);
+  pack("ctx-guard", guard_flag(o_guard, from));
   flags_len = cfg_len;
   pack_tree();
   if (o_diff) msg = add_diff(msg, &len);
@@ -1504,6 +1655,9 @@ static int cmd_status(void) {
   printf(" sid=%s cwd=%s%s\n", *w.sid ? w.sid : "pending", saved("--cwd", 0) ?: "?",
          tree_text(saved("worktree", 0), saved("branch", 0)));
   if (*w.denied) printf("denied=%s\n", w.denied);
+  if (w.use.calls | w.use.in | w.use.made | w.use.read | w.use.out)
+    printf("usage: ctx=%s peak=%s calls=%lld in=%s (writes %s) read=%s out=%s\n", qty(w.ctx), qty(w.use.peak),
+           w.use.calls, qty(w.use.in + w.use.made), qty(w.use.made), qty(w.use.read), qty(w.use.out));
   unsigned n = w.head < RING ? w.head : RING - 1;  // a retracted note may have overwritten the oldest entry
   if (n > (unsigned)o_events) n = o_events;
   for (unsigned i = w.head - n; i != w.head; i++) {
@@ -1678,7 +1832,8 @@ static int cmd_attach(void) {
   if (chdir(workdir())) die(1, "%s: %s", workdir(), strerror(errno));
   strlcpy(w.st, "attached", sizeof w.st);
   w.since = time(NULL);
-  if (pwrite(fd, &w, sizeof w, 0) != sizeof w) die(1, "w/%s: %s", name, strerror(errno));
+  // Only the fields both layouts share: a 0.1.0 file keeps its saved flags right after them.
+  if (pwrite(fd, &w, offsetof(Worker, use), 0) != (ssize_t)offsetof(Worker, use)) die(1, "w/%s: %s", name, strerror(errno));
   fcntl(fd, F_SETFD, 0);  // claude holds the lock until it exits; its own children don't inherit it
   signal(SIGPIPE, SIG_DFL);
   add_flags(argv, 6, saved_buf, saved_len);
@@ -1777,6 +1932,173 @@ static int cmd_log(void) {  // the facts needed to diagnose a run, without the t
   return 0;
 }
 
+static int log_name(const char *file, char *d, size_t cap) {  // NAME of NAME-SECONDS-PID.jsonl into d, or 0
+  size_t n = strlen(file);
+  const char *p = file + n - 6;
+  if (n < 6 || strcmp(p, ".jsonl")) return 0;
+  for (int part = 0; part < 2; part++) {
+    const char *digits = p;
+    while (p > file && p[-1] >= '0' && p[-1] <= '9') p--;
+    if (p == digits || p == file || *--p != '-') return 0;
+  }
+  if (p == file || (size_t)(p - file) >= cap) return 0;
+  snprintf(d, cap, "%.*s", (int)(p - file), file);
+  return 1;
+}
+
+typedef struct { char name[72], model[64], repo[64]; Usage u; int partial; } Row;
+
+static int biggest(const void *a, const void *b) {
+  const Usage *x = &((const Row *)a)->u, *y = &((const Row *)b)->u;
+  long long m = x->in + x->made + x->read + x->out, n = y->in + y->made + y->read + y->out;
+  return (m < n) - (m > n);
+}
+
+static void json_str(const char *s) {
+  putchar('"');
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\') printf("\\%c", c);
+    else if (c < 0x20) printf("\\u%04x", c);
+    else putchar(c);
+  }
+  putchar('"');
+}
+
+static void json_usage(const Usage *u, int partial) {
+  printf("\"partial_turns\":%d,", partial);
+  printf("\"calls\":%lld,\"fresh_input\":%lld,\"input\":%lld,\"cache_creation\":%lld,\"cache_read\":%lld,"
+         "\"output\":%lld,\"peak\":%lld", u->calls, u->in + u->made, u->in, u->made, u->read, u->out, u->peak);
+}
+
+static void text_row(const char *who, const char *model, const char *at, const Usage *u) {
+  printf("%-20s %-22s %-14s %6lld %7s %7s %7s %7s %6s\n", who, model, at, u->calls, qty(u->in + u->made), qty(u->made),
+         qty(u->read), qty(u->out), qty(u->peak));
+}
+
+static Row *rows;
+static int nrows;
+
+static Row *row(const char *who, const char *model, const char *where) {
+  int i = 0;
+  while (i < nrows && (strcmp(rows[i].name, who) || strcmp(rows[i].model, model) || strcmp(rows[i].repo, where))) i++;
+  if (i == nrows) {
+    rows = grow(rows, ++nrows * sizeof *rows);
+    memset(rows + i, 0, sizeof *rows);
+    strlcpy(rows[i].name, who, sizeof rows[i].name);
+    strlcpy(rows[i].model, model, sizeof rows[i].model);
+    strlcpy(rows[i].repo, where, sizeof rows[i].repo);
+  }
+  return rows + i;
+}
+
+// Tokens by worker, model and repo, from the logs in l/: each names its worker in its file name, and its directory and
+// model in its events, so there is no second store. A turn goes to the model of its last top-level request. A turn
+// with requests but no result (crashed, stopped, or still running) is partial: its calls and peak count, its tokens
+// are unknown. Skips a last line that is cut short, and goes back as far as RETAIN keeps logs. --today and --week pick
+// logs by their last write.
+static int cmd_usage(void) {
+  Usage all = {0};
+  int logs = 0, partial = 0;
+  char *line = NULL, who[72], dir[PATH_MAX], at[PATH_MAX], root_of[PATH_MAX], model[64], m[64];
+  size_t cap = 0;
+  time_t since = 0, t = time(NULL);
+  if (o_today) {
+    struct tm day = *localtime(&t);
+    day.tm_hour = day.tm_min = day.tm_sec = 0, day.tm_isdst = -1;
+    since = mktime(&day);
+  }
+  if (o_week) since = t - 7 * 86400;
+  DIR *d = opendir("l");
+  for (struct dirent *e; d && (e = readdir(d));) {
+    char path[300];
+    struct stat s;
+    if (!log_name(e->d_name, who, sizeof who) || (name && strcmp(who, name)) ||
+        (o_task && strncmp(who, o_task, strlen(o_task))))
+      continue;
+    snprintf(path, sizeof path, "l/%s", e->d_name);
+    FILE *f = stat(path, &s) || !S_ISREG(s.st_mode) || s.st_mtime < since ? NULL : fopen(path, "r");
+    if (!f) continue;
+    Usage turn = {0}, u;  // this turn's requests, until its result
+    int used = 0, skip = 0;
+    *at = *model = 0;
+    for (ssize_t n; !skip && (n = getline(&line, &cap, f)) > 0 && line[n - 1] == '\n';) {
+      const char *type = get(line, "type"), *v;
+      if (is(type, "system") && is(get(line, "subtype"), "init")) {
+        text(m, sizeof m, get(line, "model"));
+        if (*m) strlcpy(model, m, sizeof model);
+        if (*at) continue;
+        v = get(line, "original_cwd");
+        text(dir, sizeof dir, *v == '"' ? v : get(line, "cwd"));
+        if (*dir == '/') strlcpy(at, repo(dir, root_of), sizeof at);
+        // --repo is exact: the repo root, or a path below DIR even if it is gone. A deleted worktree outside its repo
+        // has no way back to it, so its row shows the worktree's own name, which only --repo-name can match.
+        skip = (o_repo && strcmp(at, o_repo) && !under(dir, o_repo)) || (o_repo_name && strcmp(base(at), o_repo_name));
+      } else if (is(type, "assistant")) {
+        const char *msg = get(line, "message");
+        int nested = *get(line, "parent_tool_use_id") == '"';
+        text(m, sizeof m, get(msg, "model"));
+        if (*m && !nested) strlcpy(model, m, sizeof model);
+        add(&turn, requested(msg, nested));
+      } else if (is(type, "result")) {
+        int counts = spent(line, &u);
+        if (!counts && !turn.calls) continue;
+        if (!counts) memset(&u, 0, sizeof u);
+        u.calls = turn.calls, u.peak = turn.peak;
+        Row *r = row(who, *model ? model : "?", *at ? base(at) : "?");
+        if (!counts) r->partial++, partial++;  // requests whose result has no tokens
+        add(&r->u, u);
+        add(&all, u);
+        memset(&turn, 0, sizeof turn);
+        used = 1;
+      }
+    }
+    if (turn.calls && !skip) {
+      Row *r = row(who, *model ? model : "?", *at ? base(at) : "?");
+      r->partial++, partial++;
+      add(&r->u, turn);
+      add(&all, turn);
+      used = 1;
+    }
+    logs += used;
+    fclose(f);
+  }
+  TIDY(if (d) closedir(d); free(line));
+  if (nrows) qsort(rows, nrows, sizeof *rows, biggest);
+  int shown = o_top && o_top < nrows ? o_top : nrows;
+  if (o_json) {
+    printf("{\"logs\":%d,\"rows\":[", logs);
+    for (int i = 0; i < shown; i++) {
+      printf("%s{\"name\":", i ? "," : "");
+      json_str(rows[i].name);
+      printf(",\"model\":");
+      json_str(rows[i].model);
+      printf(",\"repo\":");
+      json_str(rows[i].repo);
+      putchar(',');
+      json_usage(&rows[i].u, rows[i].partial);
+      putchar('}');
+    }
+    printf("],\"more\":%d,\"total\":{", nrows - shown);
+    json_usage(&all, partial);
+    puts("}}");
+  } else if (!nrows) puts("(no usage found)");
+  else {
+    printf("%-20s %-22s %-14s %6s %7s %7s %7s %7s %6s\n", "NAME", "MODEL", "REPO", "CALLS", "FRESH", "WRITES", "READ",
+           "OUT", "PEAK");
+    for (int i = 0; i < shown; i++) text_row(rows[i].name, rows[i].model, rows[i].repo, &rows[i].u);
+    if (shown < nrows) printf("(+%d more rows; --top %d shows them)\n", nrows - shown, nrows);
+    text_row("total", "", "", &all);
+    printf("%d log%s. FRESH: uncached input plus cache WRITES; READ: cache reads; PEAK: largest context\n", logs,
+           logs == 1 ? "" : "s");
+    if (partial)
+      printf("partial: %d turn%s without a result (crashed, stopped, or running); their tokens are missing\n", partial,
+             partial == 1 ? "" : "s");
+  }
+  TIDY(free(rows); free(seen));
+  return 0;
+}
+
 static const char usage[] =
     "usage: cc-orch COMMAND [NAME] [MESSAGE...] [flags]\n"
     "  spawn NAME   start a worker; blocks until its turn ends, then prints \"[NAME] status\", a trace, and the result\n"
@@ -1798,12 +2120,20 @@ static const char usage[] =
     "  --diff [RANGE] (HEAD): append `git status --short` and `git diff RANGE` to the message (256 KB max), so --ro\n"
     "    workers can review changes. RANGE: main...HEAD, SHA^!, 'HEAD -- PATH'\n"
     "  --raw-prompt: leave out the built-in instructions (narrate each phase, reply concisely, --ro's read-only note)\n"
+    "  --ctx-guard on|off|ADVICE[,CHECKPOINT] (off, or $CLAUDE_ORCHESTRATOR_CTX_GUARD; on = " GUARD "): at these\n"
+    "    thousands of context tokens, steer once to keep context lean, then once to write a handoff file at a natural\n"
+    "    checkpoint. Only mid-turn, after a tool call: never interrupts or starts a turn. Sticks until send changes it\n"
     "spawn: --resume SESSION_ID  --worktree [NAME]     send: --interrupt (abort the current step first)\n"
     "status, tail: --events N (12)     list: --limit N (20)     log: --tail N (5)\n"
+    "usage [NAME]: tokens by worker, model and repo from the logs (kept 7 days), biggest first. --today | --week\n"
+    "  --repo DIR (exact: that repo, or paths under DIR)  --repo-name NAME (the REPO column; approximate, for deleted\n"
+    "  worktrees)  --task PREFIX (worker names)  --top N (20; 0 = all)  --json. \"partial\" turns have no result yet\n"
     "any: --state-dir DIR ($CLAUDE_ORCHESTRATOR_DIR or /tmp/cc-orch)\n"
     "status, list: \"working 3m 12c last 28s\" = turn age, tool calls, time since progress; \"warm 8m left\" = idle but\n"
     "  loaded (~300 MB); \"idle\" = exited. send resumes either. \"wt=PATH (BRANCH)\" = its --worktree, which send reuses\n"
-    "header: \"ctx=214k\" = context size; \"sub=N\" = subagents it ran. Replies over 4 KB print their start and a path\n"
+    "header: \"ctx=214k\" = context size, \"peak=\" its high since spawn if higher; \"in= read= out=\" = this turn's\n"
+    "  tokens: fresh input (with cache writes), cache reads, output; \"sub=N\" = subagents it ran. status: the same since\n"
+    "  spawn. Replies over 4 KB print their start and a path\n"
     "exit: 0 ok/stopped/steered, 1 error, 2 usage, 124 timeout, 127 claude not found\n"
     "-h, --help: this text     -v, --version: print the version\n";
 
@@ -1812,7 +2142,8 @@ static const struct { const char *flag; const char **str; int *num; } flags[] = 
     {"--append-system-prompt", &o_system, 0}, {"--resume", &o_resume, 0}, {"--max-budget-usd", &o_budget, 0},
     {"--prompt-file", &o_file, 0}, {"--state-dir", &o_state, 0}, {"--timeout", 0, &o_timeout},
     {"--idle-ttl", 0, &o_ttl}, {"--events", 0, &o_events}, {"--limit", 0, &o_limit}, {"--tail", 0, &o_tail},
-    {"--trace", 0, &o_trace}};
+    {"--trace", 0, &o_trace}, {"--ctx-guard", &o_guard, 0}, {"--repo", &o_repo, 0}, {"--task", &o_task, 0},
+    {"--top", 0, &o_top}, {"--repo-name", &o_repo_name, 0}};
 
 // Find the flag in the usage text closest to `a`. Returns the edit distance; 0 means `a` is a flag.
 static int closest(const char *a, char out[32]) {
@@ -1864,6 +2195,9 @@ int main(int argc, char **argv) {
     if (!strcmp(a, "--allow-agents")) { o_agents = 1; continue; }
     if (!strcmp(a, "--all")) { o_all = 1; continue; }
     if (!strcmp(a, "--follow") || !strcmp(a, "-f")) { o_follow = 1; continue; }
+    if (!strcmp(a, "--today")) { o_today = 1; continue; }
+    if (!strcmp(a, "--week")) { o_week = 1; continue; }
+    if (!strcmp(a, "--json")) { o_json = 1; continue; }
     if ((v = strchr(a, '='))) *v++ = 0;
     if (!strcmp(a, "--worktree") || !strcmp(a, "--diff")) {
       *(a[2] == 'w' ? &o_worktree : &o_diff) = v ? v : i + 1 < argc && *argv[i + 1] != '-' ? argv[++i] : "";
@@ -1890,16 +2224,22 @@ int main(int argc, char **argv) {
     return 2;
   }
   int spawn = !strcmp(cmd, "spawn"), send = !strcmp(cmd, "send"), list = !strcmp(cmd, "list");
-  int tail = !strcmp(cmd, "tail"), attach = !strcmp(cmd, "attach");
-  if (!spawn && !send && !list && !tail && !attach && strcmp(cmd, "status") && strcmp(cmd, "stop") && strcmp(cmd, "log"))
-    die(2, "unknown command '%.40s'; the command comes first: cc-orch spawn|send|status|tail|attach|list|stop|log NAME", cmd);
+  int tail = !strcmp(cmd, "tail"), attach = !strcmp(cmd, "attach"), use = !strcmp(cmd, "usage");
+  if (!spawn && !send && !list && !tail && !attach && !use && strcmp(cmd, "status") && strcmp(cmd, "stop") &&
+      strcmp(cmd, "log"))
+    die(2, "unknown command '%.40s'; the command comes first: cc-orch spawn|send|status|tail|attach|list|stop|log|usage NAME", cmd);
+  if ((o_today || o_week || o_json || o_repo || o_repo_name || o_task || o_top != 20) && !use)
+    die(2, "--today, --week, --repo, --repo-name, --task, --top and --json only work with usage");
+  if (o_repo && o_repo_name) die(2, "use --repo DIR (exact) or --repo-name NAME (by the REPO column), not both");
+  if (o_today && o_week) die(2, "use --today or --week, not both");
+  if (o_guard && !spawn && !send) die(2, "--ctx-guard only works with spawn and send");
   if (o_worktree && *o_worktree && (!name || strpbrk(o_worktree, " \t\n")))
     die(2, "--worktree took '%.40s' as its name; put it last, or use --worktree=NAME", o_worktree);
   if (o_all && strcmp(cmd, "stop")) die(2, "--all only works with stop");
   if (o_follow && !tail) die(2, "--follow only works with tail");
   if (o_diff && !spawn && !send) die(2, "--diff only works with spawn and send");
   if (o_all && name) die(2, "got both --all and '%.40s'; use `cc-orch stop --all` or `cc-orch stop NAME`", name);
-  if (!name && !list && !o_all)
+  if (!name && !list && !o_all && !use)
     die(2, "%s needs a worker name: cc-orch %s NAME%s", cmd, cmd,
         spawn || send ? " MESSAGE" : !strcmp(cmd, "stop") ? " (or --all)" : "");
   size_t n = name ? strlen(name) : 0;
@@ -1911,8 +2251,15 @@ int main(int argc, char **argv) {
     die(2, "%s takes %s, so '%.40s' is extra", cmd, list ? "no name (use status NAME)" : "one name", words[0]);
 
   // Resolve everything relative to the caller's directory before moving into the state dir.
-  char *msg = NULL, path[PATH_MAX], cwd[PATH_MAX];
+  char *msg = NULL, path[PATH_MAX], cwd[PATH_MAX], top[PATH_MAX];
   size_t len = 0;
+  if (o_repo) {  // a path that is gone (a deleted worktree) must be absolute, and matches as written
+    if (realpath(o_repo, path)) strlcpy(top, repo(path, cwd), sizeof top);
+    else if (*o_repo == '/' && errno == ENOENT) strlcpy(top, o_repo, sizeof top);
+    else die(2, "--repo %s: %s", o_repo, strerror(errno));
+    for (size_t k = strlen(top); k > 1 && top[k - 1] == '/';) top[--k] = 0;
+    o_repo = top;
+  }
   if (o_cwd || spawn) {
     if (!realpath(o_cwd ? o_cwd : ".", cwd)) die(2, "--cwd %s: %s", o_cwd ? o_cwd : ".", strerror(errno));
     o_cwd = cwd;
@@ -1967,5 +2314,6 @@ int main(int argc, char **argv) {
   if (o_all) return cmd_stop_all();
   if (tail) return cmd_tail();
   if (attach) return cmd_attach();
+  if (use) return cmd_usage();
   return !strcmp(cmd, "status") ? cmd_status() : !strcmp(cmd, "stop") ? cmd_stop() : cmd_log();
 }

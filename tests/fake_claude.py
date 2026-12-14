@@ -13,6 +13,10 @@ turn:
   @reply TEXT              the final reply (default: "done: FIRST LINE", plus " | steer: TEXT" per steer)
   @reply-bytes N           a final reply of N bytes over many lines
   @ctx N                   context size in tokens
+  @emit JSON               write JSON to stdout as is (raw assistant usage events, streamed or nested blocks)
+  @usage IN MADE READ OUT  the result's usage totals: input, cache writes, cache reads, output
+  @result-uuid UUID        the result's uuid (default: random)
+  @zero-turn               after the result, repeat it as a result that ran no turns, as after a background subagent
   @sub N                   subagents spawned by this process so far
   @api-error STATUS        fail the turn with this API status
   @stderr TEXT             write TEXT to stderr
@@ -135,6 +139,7 @@ class Session:
         if msg is None:
             return "eof" if self.stdin.eof else None
         if msg.get("type") == "control_request":
+            record(ev="interrupt")
             emit({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"]}})
             return "interrupt"
         self.queue.append(msg)
@@ -174,11 +179,13 @@ class Session:
     def turn(self, msg):
         text = msg["message"]["content"]
         turn = {"consumed": [msg.get("uuid")], "steers": []}
-        emit({"type": "system", "subtype": "init", "session_id": self.sid, "cwd": self.cwd, "tools": []})
+        emit({"type": "system", "subtype": "init", "session_id": self.sid, "cwd": self.cwd, "tools": [],
+              "model": flag(self.argv, "--model") or "fake"})
         emit({"type": "system", "subtype": "session_state_changed", "state": "running"})
         emit({"type": "command_lifecycle", "command_uuid": msg.get("uuid"), "state": "started"})
         prose = [l for l in text.splitlines() if l.strip() and not l.startswith("@")]
         reply, ctx, error, denials, ended = None, 0, None, [], None
+        totals, result_uuid, zero_turn = None, str(uuid.uuid4()), False
         for n, line in enumerate(l for l in text.splitlines() if l.startswith("@")):
             word, _, arg = line.partition(" ")
             tid = "toolu_%02d" % n
@@ -211,8 +218,17 @@ class Session:
                 reply = body[:size]
             elif word == "@ctx":
                 ctx = int(arg)
-                emit({"type": "assistant", "message": {"content": [], "usage": {
+                emit({"type": "assistant", "message": {"id": "msg_" + uuid.uuid4().hex, "content": [], "usage": {
                     "input_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": ctx - 3}}})
+            elif word == "@emit":
+                emit(json.loads(arg))
+            elif word == "@usage":
+                totals = dict(zip(("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                                   "output_tokens"), map(int, arg.split())))
+            elif word == "@result-uuid":
+                result_uuid = arg
+            elif word == "@zero-turn":
+                zero_turn = True
             elif word == "@sub":
                 self.spawned = int(arg)
             elif word == "@api-error":
@@ -225,7 +241,7 @@ class Session:
         if reply is None:
             reply = "done: " + (prose[0] if prose else "(empty)") + "".join(" | steer: " + s for s in turn["steers"])
         result = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": reply,
-                  "session_id": self.sid, "stop_reason": "end_turn", "terminal_reason": "completed",
+                  "session_id": self.sid, "uuid": result_uuid, "stop_reason": "end_turn", "terminal_reason": "completed",
                   "permission_denials": denials, "subagent_stats": {"spawned": self.spawned},
                   "usage": {"iterations": [{"input_tokens": 3, "cache_creation_input_tokens": 0,
                                             "cache_read_input_tokens": max(ctx - 3, 0)}] if ctx else []}}
@@ -234,7 +250,11 @@ class Session:
                           result="[Request interrupted by user]")
         elif error:
             result.update(is_error=True, api_error_status=error, result="API Error: %d" % error)
+        if totals:
+            result["usage"].update(totals)
         emit(result)
+        if zero_turn:
+            emit(dict(result, num_turns=0, result="", uuid=str(uuid.uuid4())))
         for done in turn["consumed"]:
             emit({"type": "command_lifecycle", "command_uuid": done, "state": "completed"})
         emit({"type": "system", "subtype": "session_state_changed", "state": "idle"})

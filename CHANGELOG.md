@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `--ctx-guard on|off|ADVICE[,CHECKPOINT]` and `$CLAUDE_ORCHESTRATOR_CTX_GUARD`: opt-in, saved with the worker. Steers
+  once at 120k context tokens to keep context lean and once at 150k to write a handoff file, only mid-turn after a
+  tool call. Never interrupts, stops work, or starts a turn; each level is sent once per session, across resumes.
+- `usage [NAME] [--today|--week] [--repo DIR|--repo-name NAME] [--task PREFIX] [--top N] [--json]`: tokens by worker,
+  model and repo from the existing logs, from deduplicated `result` events, with partial turns reported.
+- Headers show `peak=` when the session's peak context is above the current one, and the turn's tokens as
+  `in= read= out=`. `status` shows the totals since spawn.
+
+### Changed
+
+- The worker file layout is `ccorch2`. Files from 0.1.0 still load, and the next turn rewrites them, so workers survive
+  the upgrade.
+
 ## [0.1.0] - 2026-12-09
 
 Initial release.
