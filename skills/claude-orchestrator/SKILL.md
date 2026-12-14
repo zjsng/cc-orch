@@ -44,13 +44,13 @@ cc-orch list --cwd /abs/repo       # every chat shares one worker list, so scope
    - **Done criterion**: the exact checks that must pass.
 
    Workers load `CLAUDE.md` themselves, and `cc-orch` adds the narration and report format, so the brief carries only what is specific to this task.
-2. **Spawn**, or `send` to a worker that already knows the code. Use a new name for unrelated work, after context drift, or to review another worker's diff. When a header brings the `ctx>=200k` hint, have that worker write a handoff file, and brief a fresh worker from it for the next phase.
-   - **Model**: the default is `opus` at `high`. Use `--model sonnet --effort medium` for merges, rebases, worktree cleanup, formatting, PR bodies, and doc edits. Reserve `--effort xhigh` for hard root causes and architecture; integration and benchmark runs keep the default.
-3. **Steer.** Pass user changes on with `send`. Check `status` only when the user asks. *Done when* the turn's task exits.
-4. **Check** the header (`error`, `timeout`, `denied=`, `bg=`, `sub=`), any `hint:`, and the result against the done criterion. A long reply ends in `...[truncated; full reply: PATH]`; read PATH when the start is not enough. Close gaps with `send`. *Done when* command output or file evidence backs every requirement, or a blocker is isolated.
-5. **Report** changes (file links), exact check results, and open decisions.
+2. **Route** by task shape with [`references/routing.md`](references/routing.md): writer, model, review, and stop condition.
+3. **Spawn**, or `send` to a worker that already knows the code. Use a new name for unrelated work, after context drift, or to review another worker's diff. When a header brings the `ctx>=200k` hint, have that worker write a handoff file, and brief a fresh worker from it for the next phase.
+4. **Steer.** Pass user changes on with `send`. Check `status` only when the user asks. *Done when* the turn's task exits.
+5. **Check** the header (`error`, `timeout`, `denied=`, `bg=`, `sub=`), any `hint:`, and the result against the done criterion. A long reply ends in `...[truncated; full reply: PATH]`; read PATH when the start is not enough. Close gaps with `send`. *Done when* command output or file evidence backs every requirement, or a blocker is isolated.
+6. **Report** changes (file links), exact check results, and open decisions.
 
-For a multi-wave campaign, keep the plan and each wave's outcome in a campaign file, and start each wave in a fresh conversation that reads it.
+For a multi-wave campaign, keep the plan and each wave's outcome in a campaign file, and start each wave in a fresh conversation that reads its plan. Before discovery repeats, or for a repo command that must outlive you, read [`references/task-companion.md`](references/task-companion.md); to measure routing, [`references/pilot.md`](references/pilot.md).
 
 When a turn is denied, fails, times out, or won't end, read [`references/parallel-and-recovery.md`](references/parallel-and-recovery.md).
 
