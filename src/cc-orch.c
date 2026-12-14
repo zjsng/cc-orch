@@ -376,12 +376,12 @@ static void add(Usage *t, Usage d) {
 }
 
 static const char *qty(long long n) {  // 950, 12k, 1.2M; valid for the next seven calls
-  static char b[8][16];
+  static char b[8][32];
   static int k;
   char *d = b[k++ & 7];
-  if (n < 1000) snprintf(d, 16, "%lld", n);
-  else if (n < 1000000) snprintf(d, 16, "%lldk", n / 1000);
-  else snprintf(d, 16, "%.1fM", n / 1e6);
+  if (n < 1000) snprintf(d, sizeof b[0], "%lld", n);
+  else if (n < 1000000) snprintf(d, sizeof b[0], "%lldk", n / 1000);
+  else snprintf(d, sizeof b[0], "%.1fM", n / 1e6);
   return d;
 }
 
