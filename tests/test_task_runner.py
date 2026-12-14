@@ -193,6 +193,28 @@ class HandoffTests(RunnerBase):
                 self.git(self.repo, "checkout", "-q", "main")
         self.assertFalse([c for c in self.calls() if isinstance(c, list) and c[0] == "stop"])
 
+    def test_ambiguous_endings_fail_closed(self):
+        cases = {  # a handoff file or a misplaced signal without a final signal line is never "completed"
+            "tail": ({"reply": CONTINUE + "\nHandoff: X", "handoff": HANDOFF}, "not as its last line", True),
+            "nosig": ({"reply": "all done", "handoff": HANDOFF}, "does not end with the continuation", True),
+            "bad": ({"reply": "all done", "handoff": "next: token=abcdef123"}, "credential", False),
+        }
+        for case, (step, reason, ready) in cases.items():
+            with self.subTest(case):
+                self.plan(step, {"reply": "done"})
+                (self.fake / "step.json").write_text("0")
+                before = len(self.spawns())
+                code, out = self.run_fix("a-" + case)
+                self.assertEqual(code, 6, out)
+                self.assertIn(reason, out)
+                self.assertEqual(len(self.spawns()), before + 1)
+                self.assertEqual((self.state / "runs" / ("a-" + case) / "next-brief.md").exists(), ready)
+                self.assertEqual(self.fix("a-" + case)["outcome"], "handoff-stopped")
+        code, out = self.run_cmd("run", "a-tail", "--resume")  # only a deliberate resume continues
+        self.assertEqual(code, 0, out)
+        self.assertIn("UNIQUE-HANDOFF-MARKER", Path(self.spawns()[-1][self.spawns()[-1].index("--prompt-file") + 1])
+                      .read_text())
+
     def test_running_job_and_stale_note_stop_the_handoff(self):
         dep = self.repo / "dep.cfg"
         dep.write_text("v1\n")
@@ -281,6 +303,37 @@ class ReportTests(RunnerBase):
         code, out = self.run_cmd("fix", "report", "--repo", str(self.repo))
         self.assertIn("not dollars, and not plan quota", out)
         self.assertNotIn("$", out)
+
+    def test_linked_worktree_records_group_by_repository(self):
+        wt = self.tmp / "wt"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat", str(wt))
+        code, out = self.run_cmd("run", "m-wt", "--shape", "mechanical", "--repo", str(wt), "--",
+                                 sys.executable, "-c", "pass", brief="")
+        self.assertEqual(code, 0, out)
+        record = self.fix("m-wt")
+        self.assertEqual(record["repo"], os.path.realpath(wt))  # the actual worktree stays for handoff and locks
+        self.assertEqual(record["repo_id"], os.path.realpath(self.repo / ".git"))
+        self.record("legacy-wt", "pilot", "yes", 1)  # a record without an identity matches its exact path only
+        legacy = self.state / "fixes" / "legacy-wt.json"
+        legacy.write_text(legacy.read_text().replace(os.path.realpath(self.repo), os.path.realpath(wt)))
+        other = self.tmp / "other"
+        other.mkdir()
+        self.git(self.tmp, "clone", "-q", str(self.repo), str(other / "repo"))  # same basename, separate clone
+
+        def records(repo, *extra):
+            code, out = self.run_cmd("fix", "report", "--repo", str(repo), "--json", *extra)
+            self.assertEqual(code, 0, out)
+            return json.loads(out)["groups"]["pilot"]["records"]
+
+        self.assertEqual((records(self.repo), records(wt), records(other / "repo")), (1, 2, 0))
+        self.assertEqual((records(self.repo, "--shape", "mechanical"), records(self.repo, "--shape", "sweep")), (1, 0))
+        self.git(self.repo, "worktree", "remove", "--force", str(wt))
+        self.assertEqual(records(self.repo), 1)
+        code, out = self.run_cmd("fix", "record", "m-wt", "--repo", str(self.repo), "--accepted", "yes")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_cmd("fix", "record", "m-wt", "--repo", str(other / "repo"), "--accepted", "no")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.fix("m-wt")["quality"], {"accepted": "yes"})
 
     def test_record_keeps_quality_across_runner_saves(self):
         self.plan({}, {})

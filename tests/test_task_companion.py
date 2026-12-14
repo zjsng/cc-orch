@@ -113,7 +113,11 @@ class JobTests(Base):
         rc, out = self.run_task("job", "start", "same", "--", "true")
         self.assertEqual(rc, 0, out)  # the same command still deduplicates
         self.assertIn("not launching it again", out)
-        self.assertEqual(self.run_task("job", "start", "fresh-id", "--", "false")[0], 1)
+        rc, out = self.run_task("job", "start", "fresh-id", "--", "false")
+        if rc == 0:  # the launch may settle while `false` still runs: transient, so wait for its exit
+            self.assertIn("running", out)
+            rc, out = self.run_task("job", "wait", "fresh-id", "--timeout", "20")
+        self.assertEqual(rc, 1, out)  # the verdict is still the failed exit
 
         for job_id, first, second in (("split", ["echo", "a b"], ["echo", "a", "b"]),
                                       ("shift", ["echo", "ab", ""], ["echo", "a", "b"]),

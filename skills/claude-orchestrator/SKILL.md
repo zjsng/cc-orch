@@ -50,6 +50,20 @@ cc-orch list --cwd /abs/repo       # every chat shares one worker list, so scope
 5. **Check** the header (`error`, `timeout`, `denied=`, `bg=`, `sub=`), any `hint:`, and the result against the done criterion. A long reply ends in `...[truncated; full reply: PATH]`; read PATH when the start is not enough. Close gaps with `send`. *Done when* command output or file evidence backs every requirement, or a blocker is isolated.
 6. **Report** changes (file links), exact check results, and open decisions.
 
+**Normal fix path.** When the user invokes this skill for a fix, run it through the runner (details in [`references/task-companion.md`](references/task-companion.md)); the direct commands above stay available for everything else:
+
+```bash
+T=<skill>/scripts/cc-task.py
+export CC_TASK_DIR=/abs/private/cc-task   # one stable private dir per repo, shared by its linked checkouts
+python3 -B "$T" run auth-expiry-1 --shape small-repro --repo /abs/checkout <<'EOF'
+<brief>
+EOF
+python3 -B "$T" fix record auth-expiry-1 --repo /abs/repo --accepted yes --gates-first-run pass \
+  --reviewer-findings 0 --human-corrections 0   # quality, once merged
+```
+
+Pass `--repo` explicitly, give each fix a scoped id unique across every repo sharing the state dir, keep the default `--ctx-guard`, pass on the user's `--model` or `--role` when they name one, and add no privileges. With mixed shapes, compare with `fix report --repo /abs/repo --shape SHAPE`; records of unknown shape stay unknown.
+
 For a multi-wave campaign, keep the plan and each wave's outcome in a campaign file, and start each wave in a fresh conversation that reads its plan. Before discovery repeats, for a repo command that must outlive you, or to have one command route a fix, run it, hand off at the context checkpoint and save its usage, read [`references/task-companion.md`](references/task-companion.md); to measure routing, [`references/pilot.md`](references/pilot.md).
 
 When a turn is denied, fails, times out, or won't end, read [`references/parallel-and-recovery.md`](references/parallel-and-recovery.md).

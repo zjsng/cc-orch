@@ -32,7 +32,7 @@ directory: --dir, else $CC_TASK_DIR, else ${XDG_STATE_HOME:-~/.local/state}/cc-t
       Continue a stopped handoff from its ready brief, after the same live-writer checks.
   fix record TASK [--repo DIR --group baseline|pilot] [--accepted yes|no] [--gates-first-run pass|fail] ...
       Record a fix's quality, or a baseline fix (with --usage-prefix for its cc-orch worker names).
-  fix report --repo DIR [--json]
+  fix report --repo DIR [--shape SHAPE] [--json]
       Compare baseline and pilot: accepted fixes with complete usage only, medians and ranges, unknowns counted.
 """
 
@@ -138,6 +138,21 @@ def repo_top(path):
         return None
     rc, out = git(path, "rev-parse", "--show-toplevel")
     return os.path.realpath(out.strip()) if rc == 0 and out.strip() else None
+
+
+def repo_identity(top):
+    """A checkout's repository: its canonical Git common directory, shared by every linked worktree of one clone and
+    distinct for separate clones, whatever their basenames. None when top is not a checkout."""
+    rc, out = git(top, "rev-parse", "--git-common-dir")
+    return os.path.realpath(os.path.join(top, out.strip())) if rc == 0 and out.strip() else None
+
+
+def same_repo(record, repo_id, top):
+    """Whether a run or fix record belongs to the repository at top: by Git common directory when both sides have
+    one, which survives removing the linked worktree the record was made in; otherwise by its exact checkout path."""
+    if repo_id and record.get("repo_id"):
+        return record["repo_id"] == repo_id
+    return record.get("repo") == top
 
 
 def changes(top, *pathspec):
@@ -735,8 +750,9 @@ def read_handoff(path, since):
     return [], text
 
 
-def wants_continue(report):
-    """True when the reply's last line is the continuation signal; None when the full reply cannot be read."""
+def continuation(report):
+    """Where the reply carries the continuation signal: "last" (its final line), "elsewhere", "absent", or None
+    when the full reply cannot be read."""
     lines = [l.strip() for l in report.splitlines() if l.strip()]
     m = TRUNCATED_RE.search(lines[-1]) if lines else None
     if m:
@@ -747,7 +763,9 @@ def wants_continue(report):
                 lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
         except OSError:
             return None
-    return bool(lines) and lines[-1] == SIGNAL
+    if lines and lines[-1] == SIGNAL:
+        return "last"
+    return "elsewhere" if SIGNAL in lines else "absent"
 
 
 def save_run(rdir, run):
@@ -842,11 +860,15 @@ def drive(args, root, run, rdir, top, r, brief):
         if worker["exit"] != 0 or worker["status"] != "ok":
             print("cc-task: %s ended %s (exit %d); not continuing" % (worker["name"], worker["status"], worker["exit"]))
             return worker["exit"] or 1, "failed"
-        wants = wants_continue(report) if r["role"] == "writer" else False
-        if wants is False:
+        sig = continuation(report) if r["role"] == "writer" else "absent"
+        if sig == "absent" and not os.path.lexists(handoff):
             print("cc-task: %s finished. Review before it counts: %s" % (worker["name"], r["review"]))
             return 0, "completed"
-        reasons = [] if wants else ["cannot read %s's full reply to confirm its continuation line" % worker["name"]]
+        # Anything short of a final signal line is ambiguous: stop (fail closed), never continue or call it done.
+        reasons = {"last": [], None: ["cannot read %s's full reply to confirm its continuation line" % worker["name"]],
+                   "elsewhere": ["%s's reply has the continuation line, but not as its last line" % worker["name"]],
+                   "absent": ["%s wrote a handoff but its reply does not end with the continuation line"
+                              % worker["name"]]}[sig]
         reasons += ["its header shows %s" % t for t in header.split() if t.startswith(("bg=", "denied="))]
         problems, text = read_handoff(handoff, worker["started"])
         reasons += problems + blockers(args, root, top) + drift(root, run, top)
@@ -933,8 +955,8 @@ def task_run(args, root):
             raise Fail(2, "not a git checkout: %s" % args.repo)
         r = route(args.shape, args.role, args.model, args.effort, bool(args.argv))
         if run is None:
-            run = {"schema": SCHEMA, "task": args.task, "repo": top, "shape": args.shape, "counter": 0, "workers": [],
-                   "elapsed_s": 0.0, "first_head": None}
+            run = {"schema": SCHEMA, "task": args.task, "repo": top, "repo_id": repo_identity(top), "shape": args.shape,
+                   "counter": 0, "workers": [], "elapsed_s": 0.0, "first_head": None}
         elif run["repo"] != top or run["shape"] != args.shape:
             raise Fail(2, "%s is a %s task in %s; use a new task id" % (args.task, run["shape"], run["repo"]))
         elif run.get("state") == "handoff-stopped":
@@ -1052,7 +1074,8 @@ def persist_fix(args, root, run, outcome):
         entry = {k: w.get(k) for k in ("name", "role", "model", "effort", "exit", "status")}
         entry["elapsed_s"] = round(w["ended"] - w["started"], 1) if w.get("ended") else None
         workers.append(entry)
-    record.update(schema=SCHEMA, task=run["task"], repo=run["repo"], shape=run["shape"], outcome=outcome,
+    record.update(schema=SCHEMA, task=run["task"], repo=run["repo"], repo_id=run.get("repo_id"), shape=run["shape"],
+                  outcome=outcome,
                   group=record.get("group", "pilot"), elapsed_s=round(run["elapsed_s"], 1), workers=workers,
                   revision={"start": run["first_head"], "end": end, "branch": run["seg"]["branch"]},
                   usage=usage, incomplete=incomplete, updated=stamp(now()))
@@ -1072,13 +1095,14 @@ def fix_record(args, root):
     top = repo_top(args.repo) if args.repo else None
     if args.repo and top is None:
         raise Fail(2, "not a git checkout: %s" % args.repo)
+    repo_id = repo_identity(top) if top else None
     if record is None:
         if not top or not args.group:
             raise Fail(2, "a new fix record needs --repo and --group (baseline: a fix done before routing)")
-        record = {"schema": SCHEMA, "task": args.task, "repo": top, "shape": args.shape, "outcome": "recorded",
-                  "usage": None, "incomplete": ["usage unknown"], "workers": [], "quality": {}}
-    elif top and top != record.get("repo"):
-        raise Fail(2, "%s belongs to %s" % (args.task, record.get("repo")))
+        record = {"schema": SCHEMA, "task": args.task, "repo": top, "repo_id": repo_id, "shape": args.shape,
+                  "outcome": "recorded", "usage": None, "incomplete": ["usage unknown"], "workers": [], "quality": {}}
+    elif top and not same_repo(record, repo_id, top):
+        raise Fail(2, "%s belongs to %s" % (args.task, record.get("repo_id") or record.get("repo")))
     for field in ("group", "shape"):
         if getattr(args, field):
             record[field] = getattr(args, field)
@@ -1138,18 +1162,24 @@ def group_summary(records):
 
 def fix_report(args, root):
     top = repo_top(args.repo) or os.path.realpath(args.repo)
+    repo_id = repo_identity(top)
     fixes, records = os.path.join(root, "fixes"), []
     for fn in sorted(os.listdir(fixes)) if os.path.isdir(fixes) else []:
         r = read_json(os.path.join(fixes, fn)) if fn.endswith(".json") else None
-        if r and r.get("repo") == top:
+        if r and not r.get("unreadable") and same_repo(r, repo_id, top):
             records.append(r)
+    shape_unknown = sum(1 for r in records if not r.get("shape"))
+    if args.shape:  # a record without a shape stays unknown: never guessed into one
+        records = [r for r in records if r.get("shape") == args.shape]
     groups = {g: group_summary([r for r in records if r.get("group") == g]) for g in ("baseline", "pilot")}
-    report = {"repo": top, "note": "token counts only: not dollars, and not plan quota", "groups": groups}
+    report = {"repo": top, "repo_id": repo_id, "shape": args.shape, "shape_unknown": shape_unknown,
+              "note": "token counts only: not dollars, and not plan quota", "groups": groups}
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
         return 0
-    print("cc-task report for %s\nToken counts only: they are not dollars, and not plan quota. Compared: accepted "
-          "fixes with complete usage." % top)
+    print("cc-task report for %s%s\nToken counts only: they are not dollars, and not plan quota. Compared: accepted "
+          "fixes with complete usage." % (top, ", shape %s (%d record(s) of unknown shape left out)"
+                                          % (args.shape, shape_unknown) if args.shape else ""))
     for g, s in groups.items():
         print("\n[%s] %d fix(es): %d accepted, %d rejected, %d acceptance unknown; %d accepted excluded for "
               "incomplete or unknown usage; %d comparable" % (g, s["records"], s["accepted"], s["rejected"],
@@ -1254,7 +1284,8 @@ def parser():
     rec.add_argument("--cc-orch", help="cc-orch binary (default $CC_TASK_CC_ORCH or cc-orch on PATH)")
     rec.set_defaults(func=fix_record)
     rep = fix.add_parser("report", help="compare baseline and pilot fixes in one repo")
-    rep.add_argument("--repo", required=True)
+    rep.add_argument("--repo", required=True, help="any checkout of the repo: linked worktrees share its records")
+    rep.add_argument("--shape", choices=SHAPES, help="only fixes of this shape (unknown shapes are left out)")
     rep.add_argument("--json", action="store_true")
     rep.set_defaults(func=fix_report)
     return top
